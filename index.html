@@ -3,6 +3,23 @@
 <head>
 <meta charset="UTF-8">
 <!--
+  GPM ACADEMIC PORTAL — Frontend v16.32 (Attainment /3 continuous; average-obtained-marks label; centered foil columns)
+  Build: 2026-11-18
+  Version: v16.20 (Two confirmed backend bugs. (1) "when external marks of term work is saved then internal got lost and vice versa" STILL happens after v16.19 — cell JSON proved termWork.internal={} while external={End Sem (TW)}. The saveMarksBatch merge logic was correct but findMarksRow read a STALE cell (didn't see the previous save's write) → merged matrix lacked the other section → writeMarksToSheet wiped it. Fix: writeMarksToSheet does its own flush+fresh read before writing and PRESERVES the other section from that read (if saving internal and passed matrix has no external but cell does, keep cell's external, and vice versa); saveMarksBatch flushes at start + passes matrixSection. (2) Foil crash "(co.ctAvg||0).toFixed is not a function" — CO attainment object stored ctAvg/etc as STRINGS via .toFixed(2), HTML consumer calls .toFixed(2) again → fails. Fixed: store raw NUMBERS. "unable to load term works marks in marks tab" was a consequence of bug 1 — internal was empty in the cell. All fixes are backend-only — redeploy the .gs.)
+  UI feature modules:
+    • Student Marks tab: all attempts with "Attempt N" labels + discrepancy footer
+    • Student case-message banner (Case 1/3 prompts)
+    • Student semester-update request form (approval-gated)
+    • Faculty Backlog tab: BACKLOG_AUTO rows assigned to me + external marks entry
+    • Admin Approvals tab: pending request queue with approve/reject/bulk
+    • Admin Alumni tab: search → view → Edit/Save toggle for alumni marks
+    • Admin New Semester tab: start semester + batch backlog auto-reg
+    • Auto-injector: detects dashboard visibility and injects nav buttons
+      (no modification to v12.85 login flow required)
+  All UI calls go through the existing apiCall(action, data) helper.
+  All routes are registered in doPost in the .gs file.
+-->
+<!--
   GPM ACADEMIC PORTAL — Frontend v12.85
   Build: 2026-11-02
   Version: v12.85
@@ -2281,6 +2298,15 @@ input[type=number] {
             </select>
           </div>
 
+          <!-- v16.17: SESSION filter (replaces v16.16 semester filter). A course always
+               runs in a fixed semester, but is re-offered each academic year (session),
+               so the right filter for "fill marks anytime" is SESSION (e.g. 2026-27).
+               Populated by populateFacultyCourseDropdowns via getAvailableSessions. -->
+          <div class="field">
+            <label>Session</label>
+            <select id="fac-marks-session-filter"><option value="">— Current —</option></select>
+          </div>
+
           <!-- v12.80: Removed CO picker — COs are defined in Course Outcomes tab -->
           <button class="btn btn-primary btn-sm" onclick="loadFacultyMarksEntry()">↻ Load Students</button>
         </div>
@@ -2782,6 +2808,7 @@ input[type=number] {
         <button class="tab-btn" data-tab="admin-tab-assignment">Course Assignment</button>
         <button class="tab-btn" data-tab="admin-tab-feedback">Feedback</button>
         <button class="tab-btn" data-tab="admin-tab-notices">Notices</button>
+        <button class="tab-btn" data-tab="admin-tab-reports">Reports</button>
         <button class="tab-btn" data-tab="admin-tab-profile">Profile</button>
       </div>
 
@@ -2953,6 +2980,7 @@ input[type=number] {
         </div>
         <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
           <button class="btn btn-primary btn-sm" id="btn-load-pending-students" onclick="loadPendingStudents()">↻ Refresh List</button>
+          <button class="btn btn-primary btn-sm" onclick="rebuildRegisteredCourses()">🔄 Rebuild Registered Courses Matrix</button>
         </div>
         <div id="admin-pending-students-table"></div>
 
@@ -3065,6 +3093,85 @@ input[type=number] {
           <button class="btn btn-secondary btn-sm" id="admin-toggle-fb-window" onclick="toggleFeedbackWindow()">Toggle Window</button>
         </div>
         <div id="admin-feedback-summary" class="fb-summary-wrap"></div>
+      </div>
+
+      <!-- v15.1: Admin Reports Tab — Semester Pass Report + Degree Completion Report -->
+      <div id="admin-tab-reports" class="hidden">
+        <div class="section-heading">Admin Reports</div>
+        <div class="alert alert-info" style="margin-top:8px">
+          Generate student pass reports per semester and degree-completion reports from alumni records.
+        </div>
+
+        <!-- Semester Pass Report -->
+        <div class="section-heading" style="margin-top:16px">Semester Pass Report</div>
+        <div class="alert alert-info" style="font-size:12px">
+          Lists every active student with their roll number, name, branch, courses passed/failed, and overall result (PASSED / FAILED / IN_PROGRESS when marks are not yet fully entered). Filter by branch and/or semester of admission.
+        </div>
+        <div class="fb-filters">
+          <div class="field">
+            <label>Branch</label>
+            <select id="admin-pass-rpt-branch">
+              <option value="">All Branches</option>
+              <option value="CE">Civil Engineering (CE)</option>
+              <option value="CSE">Computer Science and Engineering (CSE)</option>
+              <option value="EE">Electrical Engineering (EE)</option>
+              <option value="EC">Electronics Engineering (EC)</option>
+              <option value="FTS">Fire Technology and Safety (FTS)</option>
+              <option value="ME">Mechanical Engineering (ME)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Semester</label>
+            <select id="admin-pass-rpt-sem">
+              <option value="">All</option>
+              <option value="1">1</option><option value="2">2</option>
+              <option value="3">3</option><option value="4">4</option>
+              <option value="5">5</option><option value="6">6</option>
+            </select>
+          </div>
+          <button class="btn btn-primary btn-sm" onclick="loadSemesterPassReport()">↻ Generate Report</button>
+          <button class="btn btn-gold btn-sm" onclick="exportSemesterPassReportPDF()">📄 Export PDF</button>
+        </div>
+        <div id="admin-pass-rpt-summary" style="margin-top:10px"></div>
+        <div id="admin-pass-rpt-table" style="margin-top:10px"></div>
+
+        <!-- Degree Completion Report -->
+        <div class="section-heading" style="margin-top:24px">Degree Completion Report (via Alumni)</div>
+        <div class="alert alert-info" style="font-size:12px">
+          Aggregates alumni students by the semester/session in which they completed their degree. The completion session is stamped when a student is promoted to alumni.
+        </div>
+        <div class="fb-filters">
+          <div class="field">
+            <label>Branch</label>
+            <select id="admin-deg-rpt-branch">
+              <option value="">All Branches</option>
+              <option value="CE">Civil Engineering (CE)</option>
+              <option value="CSE">Computer Science and Engineering (CSE)</option>
+              <option value="EE">Electrical Engineering (EE)</option>
+              <option value="EC">Electronics Engineering (EC)</option>
+              <option value="FTS">Fire Technology and Safety (FTS)</option>
+              <option value="ME">Mechanical Engineering (ME)</option>
+            </select>
+          </div>
+          <button class="btn btn-primary btn-sm" onclick="loadDegreeCompletionReport()">↻ Generate Report</button>
+          <button class="btn btn-gold btn-sm" onclick="exportDegreeCompletionReportPDF()">📄 Export PDF</button>
+        </div>
+        <div id="admin-deg-rpt-summary" style="margin-top:10px"></div>
+        <div id="admin-deg-rpt-table" style="margin-top:10px"></div>
+
+        <!-- Alumni Promotion (quick action) -->
+        <div class="section-heading" style="margin-top:24px">Promote Student to Alumni</div>
+        <div class="alert alert-info" style="font-size:12px">
+          Promotes a student to alumni status. Copies their entire marks history to the AlumniMarks sheet, stamps the degree-completion session, and removes them from the active Marks sheet. Use with care — this is irreversible.
+        </div>
+        <div class="fb-filters">
+          <div class="field">
+            <label>Roll Number</label>
+            <input type="text" id="admin-promote-roll" placeholder="e.g. 21CE001" style="min-width:180px">
+          </div>
+          <button class="btn btn-danger btn-sm" onclick="promoteStudentToAlumni()">Promote to Alumni</button>
+        </div>
+        <div id="admin-promote-result" style="margin-top:10px"></div>
       </div>
 
       <!-- v9.5: Semester Management Tab -->
@@ -3231,6 +3338,7 @@ async function generateFoilPDF(foil) {
   const courseCode = (foil.course && foil.course.courseCode) || '';
   const semester = foil.semester || '';
   const batch = foil.batch || '';
+  const displaySession = foil.displaySession || foil.session || batch; // v16.24: "Session:" label
   const students = foil.students || [];
   const coCount = foil.coCount || 5;
   const cosArray = foil.cosArray || [];
@@ -3264,7 +3372,7 @@ async function generateFoilPDF(foil) {
     doc.setFont('helvetica', 'normal');
     // Row 2: Semester (left) + Batch (right)
     doc.text('Semester: ' + semester, margin, y);
-    doc.text('Batch: ' + batch, pageW - margin, y, { align: 'right' });
+    doc.text('Session: ' + displaySession, pageW - margin, y, { align: 'right' });
     y += 11;
     // Row 3: Subject Name (left) + Subject Code (right)
     // v12.80: section-specific name/code
@@ -3277,7 +3385,7 @@ async function generateFoilPDF(foil) {
       displayName = courseName + ' Practical';
       displayCode = 'P' + courseCode;
     } else if (sectionType === 'Term Work') {
-      displayName = courseName + ' Term work';
+      displayName = courseName + ' Term Work';
       displayCode = 'S' + courseCode;
     }
     doc.text('Subject Name: ' + displayName, margin, y);
@@ -3315,7 +3423,7 @@ async function generateFoilPDF(foil) {
       return [String(i+1), String(s.roll||''), String(s.name||''), String(s.ct1||0), String(s.ct1Level||attLevel(s.ct1||0, 20))];
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
     // Average attainment
     var ct1AvgLevel = students.length > 0 ? (students.reduce(function(s,s2){return s+(s2.ct1Level||0);},0)/students.length).toFixed(2) : '0';
     doc.setFontSize(8); doc.setFont('helvetica','bold');
@@ -3331,7 +3439,7 @@ async function generateFoilPDF(foil) {
       return [String(i+1), String(s.roll||''), String(s.name||''), String(s.ct2||0), String(s.ct2Level||attLevel(s.ct2||0, 20))];
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
     var ct2AvgLevel = students.length > 0 ? (students.reduce(function(s,s2){return s+(s2.ct2Level||0);},0)/students.length).toFixed(2) : '0';
     doc.setFontSize(8); doc.setFont('helvetica','bold');
     doc.text('Average Attainment Level: ' + ct2AvgLevel, margin, doc.lastAutoTable.finalY + 14);
@@ -3348,7 +3456,7 @@ async function generateFoilPDF(foil) {
       return [String(i+1), String(s.roll||''), String(s.name||''), String(s.ct1||0), String(s.ct2||0), avg.toFixed(2), cls];
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
     var adv = students.filter(function(s){return ((s.ct1||0)+(s.ct2||0))/2 >= 15;}).length;
     var avg2 = students.filter(function(s){var a=((s.ct1||0)+(s.ct2||0))/2; return a>=10 && a<15;}).length;
     var slow = students.filter(function(s){return ((s.ct1||0)+(s.ct2||0))/2 < 10;}).length;
@@ -3365,7 +3473,7 @@ async function generateFoilPDF(foil) {
       return [String(i+1), String(s.roll||''), String(s.name||''), String(s.ct3||0), String(s.ct3Level||attLevel(s.ct3||0, 20))];
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
     var ct3AvgLevel = students.length > 0 ? (students.reduce(function(s,s2){return s+(s2.ct3Level||0);},0)/students.length).toFixed(2) : '0';
     doc.setFontSize(8); doc.setFont('helvetica','bold');
     doc.text('Average Attainment Level: ' + ct3AvgLevel, margin, doc.lastAutoTable.finalY + 14);
@@ -3380,7 +3488,7 @@ async function generateFoilPDF(foil) {
       return [String(i+1), String(s.roll||''), String(s.name||''), String(s.ct4||0), String(s.ct4Level||attLevel(s.ct4||0, 20)), String(s.ct4Level||attLevel(s.ct4||0, 20))];
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
     var ct4AvgLevel = students.length > 0 ? (students.reduce(function(s,s2){return s+(s2.ct4Level||0);},0)/students.length).toFixed(2) : '0';
     doc.setFontSize(8); doc.setFont('helvetica','bold');
     doc.text('Average Attainment Level: ' + ct4AvgLevel, margin, doc.lastAutoTable.finalY + 14);
@@ -3390,14 +3498,16 @@ async function generateFoilPDF(foil) {
   if (students.length > 0) {
     doc.addPage();
     y = drawHeader('Assignment Marks', 'Theory');
+    // v16.29: v12.64 methodology — faculty enters ONE average (out of 5); the backend's
+    // splitAssignmentMarks synthesizes Asg 1-4 for display. Columns mirror v12.64 exactly.
     head = [['SNo', 'Roll No.', 'Student Name', 'Asg 1', 'Asg 2', 'Asg 3', 'Asg 4', 'Avg (out of 5)', 'Attainment Level']];
     body = students.map(function(s, i) {
       return [String(i+1), String(s.roll||''), String(s.name||''),
         String(s.assignment1||0), String(s.assignment2||0), String(s.assignment3||0), String(s.assignment4||0),
-        String(s.assignmentAvg||0), String(s.assignmentLevel||attLevel(s.assignmentAvg||0, 5))];
+        String(s.assignmentAvg||0), String(s.assignmentLevel||0)];
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
     var asgAvgLevel = students.length > 0 ? (students.reduce(function(s,s2){return s+(s2.assignmentLevel||0);},0)/students.length).toFixed(2) : '0';
     doc.setFontSize(8); doc.setFont('helvetica','bold');
     doc.text('Average Attainment Level: ' + asgAvgLevel, margin, doc.lastAutoTable.finalY + 14);
@@ -3415,7 +3525,7 @@ async function generateFoilPDF(foil) {
         String(s.attendanceMarks||0), String(s.attendanceLevel||attLevel(s.attendanceMarks||0, 5))];
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
     var attAvgLevel = students.length > 0 ? (students.reduce(function(s,s2){return s+(s2.attendanceLevel||0);},0)/students.length).toFixed(2) : '0';
     doc.setFontSize(8); doc.setFont('helvetica','bold');
     doc.text('Average Attainment Level: ' + attAvgLevel, margin, doc.lastAutoTable.finalY + 14);
@@ -3432,7 +3542,7 @@ async function generateFoilPDF(foil) {
         String(s.ct1||0), String(s.ct2||0), String(s.ct3||0), String(s.ct4||0), String(s.ctAvg||0)];
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
   }
 
   // v12.80: PAGE 9 — External CO Attainment (MOVED HERE — Theory section)
@@ -3447,10 +3557,17 @@ async function generateFoilPDF(foil) {
         String((s.externalAttainment||0).toFixed(2))];
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
-    var extAvg = foil.courseAverages ? (foil.courseAverages.externalAvg || 0) : 0;
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
+    // v16.32: "Average obtained marks = average of all student marks (on the scale of External
+    // Maximum)". Computed from THIS page's students (Theory external only): Σ externalObtained ÷
+    // Σ externalMax × 100. Previously this showed foil.courseAverages.externalAvg, which aggregates
+    // theory+practical+tw external over a mixed max basis → showed 80.00% for a 45/70 case instead
+    // of 64.29%. Now it is the theory-external average on the External Maximum scale, as a %.
+    var extSum = students.reduce(function(a, s) { return a + (s.externalObtained || 0); }, 0);
+    var extMaxSum = students.reduce(function(a, s) { return a + (s.externalMax || 0); }, 0);
+    var avgObtPct = extMaxSum > 0 ? (extSum / extMaxSum) * 100 : 0;
     doc.setFontSize(8); doc.setFont('helvetica','bold');
-    doc.text('Course average: ' + extAvg.toFixed(2), margin, doc.lastAutoTable.finalY + 14);
+    doc.text('Average obtained marks = average of all student marks (on the scale of External Maximum): ' + avgObtPct.toFixed(2) + ' %', margin, doc.lastAutoTable.finalY + 14);
   }
 
   // v12.80: PAGE 10 — Total Marks (MOVED HERE — Theory section)
@@ -3464,7 +3581,7 @@ async function generateFoilPDF(foil) {
         String(s.totalMarks||0), String(s.result||''), String(s.grade||''), String(s.gradePoint||0)];
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
     if (foil.totalSummary) {
       y = doc.lastAutoTable.finalY + 14;
       doc.setFontSize(8); doc.setFont('helvetica','bold');
@@ -3474,6 +3591,40 @@ async function generateFoilPDF(foil) {
     }
   }
   // ── END PART 1: THEORY SECTION ──────────────────────────────────────────
+
+  // v16.30: Theory CO Attainment + Final CO Attainment moved HERE (end of Part 1) so the foil
+  // is divided into 3 sequential parts (Theory → Practical → Term Work), not interleaved.
+  // PAGE: Internal CO Attainment — Theory
+  if (foil.coAttainmentTheory && foil.coAttainmentTheory.length > 0) {
+    doc.addPage();
+    y = drawHeader('CO Attainment from Theory', 'Theory');
+    head = [['CO', 'CT Attainment', 'Assignment Attainment', 'Attendance Attainment', 'CT Weight', 'Asg Weight', 'Att Weight', 'Final Internal CO Attainment']];
+    body = foil.coAttainmentTheory.map(function(co) {
+      return [co.co||'', (co.ctAvg||0).toFixed(2), (co.assignAvg||0).toFixed(2), (co.attAvg||0).toFixed(2),
+        co.ctWeight + '%', co.assignWeight + '%', co.attWeight + '%', (co.finalInternal||0).toFixed(2)];
+    });
+    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
+  }
+
+  // PAGE: Final CO Attainment — Theory
+  if (foil.finalCOAttainmentTheory && foil.finalCOAttainmentTheory.length > 0) {
+    doc.addPage();
+    y = drawHeader('Final CO Attainment — Theory', 'Theory');
+    head = [['CO', 'Internal', 'External', 'Direct*', 'Indirect**', 'Final', 'Final %', 'Target %', 'Margin', 'Status']];
+    body = foil.finalCOAttainmentTheory.map(function(co) {
+      return [co.co||'', (co.internalAttainment||0).toFixed(2), (co.externalAttainment||0).toFixed(2),
+        (co.directAttainment||0).toFixed(2), (co.indirectAttainment||0).toFixed(2),
+        (co.finalAttainment||0).toFixed(2), (co.finalPct||0).toFixed(2) + '%',
+        (co.targetPct||0) + '%', (co.margin||0).toFixed(2), co.status||''];
+    });
+    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
+      styles: {font:'helvetica', fontSize:6, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6, halign:'center'} });
+    y = doc.lastAutoTable.finalY + 10;
+    doc.setFontSize(7); doc.setFont('helvetica','italic');
+    doc.text('* Direct attainment = 30% of Internal + 70% of External', margin, y);
+    doc.text('** Final Attainment = 80% of Direct + 20% of Indirect', margin, y + 10);
+  }
 
   // ── PART 2: PRACTICAL SECTION ───────────────────────────────────────────
   // Only render if ANY student has PRA/PDA/Viva marks (non-zero)
@@ -3507,7 +3658,7 @@ async function generateFoilPDF(foil) {
       return row;
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:6, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6} });
+      styles: {font:'helvetica', fontSize:6, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6, halign:'center'} });
     // Average per CO
     y = doc.lastAutoTable.finalY + 14;
     doc.setFontSize(7); doc.setFont('helvetica','bold');
@@ -3541,7 +3692,7 @@ async function generateFoilPDF(foil) {
       return row;
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:6, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6} });
+      styles: {font:'helvetica', fontSize:6, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6, halign:'center'} });
     y = doc.lastAutoTable.finalY + 14;
     doc.setFontSize(7); doc.setFont('helvetica','bold');
     var avgLine2 = 'Average: ';
@@ -3574,7 +3725,7 @@ async function generateFoilPDF(foil) {
       return row;
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:6, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6} });
+      styles: {font:'helvetica', fontSize:6, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6, halign:'center'} });
     y = doc.lastAutoTable.finalY + 14;
     doc.setFontSize(7); doc.setFont('helvetica','bold');
     var avgLine3 = 'Average: ';
@@ -3617,95 +3768,15 @@ async function generateFoilPDF(foil) {
       return row;
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
   }
   // ── END PART 2: PRACTICAL SECTION ───────────────────────────────────────
 
-  // ── PART 3: TERM WORK SECTION ───────────────────────────────────────────
-  // Only render if ANY student has Assignment-TW/Seminar/MicroProject marks (non-zero)
-  var hasTermWorkMarks = students.some(function(s) { return (s.twAssignment||0) + (s.seminar||0) + (s.microProject||0) > 0; });
-
-  // PAGE: Term Work — Assignment
-  if (hasTermWorkMarks && fHasTwAssign) {
-    doc.addPage();
-    y = drawHeader('Term Work — Assignment', 'Term Work');
-    var twAMax = students[0] ? (students[0].twAssignmentMax || 10) : 10;
-    head = [['SNo', 'Roll No.', 'Student Name', 'Marks Obtained (out of ' + twAMax + ')', 'Attainment Level']];
-    body = students.map(function(s, i) {
-      return [String(i+1), String(s.roll||''), String(s.name||''), String(s.twAssignment||0), String(s.twAssignmentLevel||0)];
-    });
-    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
-  }
-
-  // PAGE: Term Work — Seminar
-  if (hasTermWorkMarks && fHasSeminar) {
-    doc.addPage();
-    y = drawHeader('Term Work — Seminar', 'Term Work');
-    var semMax = students[0] ? (students[0].seminarMax || 10) : 10;
-    head = [['SNo', 'Roll No.', 'Student Name', 'Marks Obtained (out of ' + semMax + ')', 'Attainment Level']];
-    body = students.map(function(s, i) {
-      return [String(i+1), String(s.roll||''), String(s.name||''), String(s.seminar||0), String(s.seminarLevel||0)];
-    });
-    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
-  }
-
-  // PAGE: Term Work — Micro Project
-  if (hasTermWorkMarks && fHasMicroProj) {
-    doc.addPage();
-    y = drawHeader('Term Work — Micro Project', 'Term Work');
-    var mpMax = students[0] ? (students[0].microProjectMax || 15) : 15;
-    head = [['SNo', 'Roll No.', 'Student Name', 'Marks Obtained (out of ' + mpMax + ')', 'Attainment Level']];
-    body = students.map(function(s, i) {
-      return [String(i+1), String(s.roll||''), String(s.name||''), String(s.microProject||0), String(s.microProjectLevel||0)];
-    });
-    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
-  }
-
-  // PAGE: Term Work Master Marks Sheet — v12.84: columns dynamic, zero-weight omitted
-  if (hasTermWorkMarks) {
-    doc.addPage();
-    y = drawHeader('Term Work Master Marks Sheet', 'Term Work');
-    var twHeadArr = ['SNo', 'Roll No.', 'Name'];
-    if (fHasTwAssign) twHeadArr.push('Assignment');
-    if (fHasSeminar) twHeadArr.push('Seminar');
-    if (fHasMicroProj) twHeadArr.push('Micro Project');
-    twHeadArr.push('Internal Total', 'External', 'Grand Total');
-    head = [twHeadArr];
-    body = students.map(function(s, i) {
-      var row = [String(i+1), String(s.roll||''), String(s.name||'')];
-      if (fHasTwAssign) row.push(String(s.twAssignment||0));
-      if (fHasSeminar) row.push(String(s.seminar||0));
-      if (fHasMicroProj) row.push(String(s.microProject||0));
-      row.push(String(s.termWorkInternalTotal||0), String(s.twExt||0), String(s.termWorkTotal||0));
-      return row;
-    });
-    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
-  }
-  // ── END PART 3: TERM WORK SECTION ───────────────────────────────────────
-
-  // ── SUMMARY SECTION (course-level, no section prefix) ───────────────────
-  // v12.80: CO ATTAINMENT — separate tables per section
-  // PAGE: Internal CO Attainment — Theory
-  if (foil.coAttainmentTheory && foil.coAttainmentTheory.length > 0) {
-    doc.addPage();
-    y = drawHeader('CO Attainment from Theory');
-    head = [['CO', 'CT Attainment', 'Assignment Attainment', 'Attendance Attainment', 'CT Weight', 'Asg Weight', 'Att Weight', 'Final Internal CO Attainment']];
-    body = foil.coAttainmentTheory.map(function(co) {
-      return [co.co||'', (co.ctAvg||0).toFixed(2), (co.assignAvg||0).toFixed(2), (co.attAvg||0).toFixed(2),
-        co.ctWeight + '%', co.assignWeight + '%', co.attWeight + '%', (co.finalInternal||0).toFixed(2)];
-    });
-    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
-  }
-
+  // v16.30: Practical CO Attainment + Final CO Attainment moved HERE (end of Part 2).
   // PAGE: Internal CO Attainment — Practical — v12.84: dynamic columns
   if (foil.coAttainmentPractical && foil.coAttainmentPractical.length > 0) {
     doc.addPage();
-    y = drawHeader('CO Attainment from Practical');
+    y = drawHeader('CO Attainment from Practical', 'Practical');
     var pracCoHead = ['CO'];
     if (fHasPRA) pracCoHead.push('PRA Attainment');
     if (fHasPDA) pracCoHead.push('PDA Attainment');
@@ -3727,13 +3798,135 @@ async function generateFoilPDF(foil) {
       return row;
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
   }
 
+  // PAGE: Final CO Attainment — Practical
+  if (foil.finalCOAttainmentPractical && foil.finalCOAttainmentPractical.length > 0) {
+    doc.addPage();
+    y = drawHeader('Final CO Attainment — Practical', 'Practical');
+    head = [['CO', 'Internal', 'External', 'Direct*', 'Indirect**', 'Final', 'Final %', 'Target %', 'Margin', 'Status']];
+    body = foil.finalCOAttainmentPractical.map(function(co) {
+      return [co.co||'', (co.internalAttainment||0).toFixed(2), (co.externalAttainment||0).toFixed(2),
+        (co.directAttainment||0).toFixed(2), (co.indirectAttainment||0).toFixed(2),
+        (co.finalAttainment||0).toFixed(2), (co.finalPct||0).toFixed(2) + '%',
+        (co.targetPct||0) + '%', (co.margin||0).toFixed(2), co.status||''];
+    });
+    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
+      styles: {font:'helvetica', fontSize:6, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6, halign:'center'} });
+    y = doc.lastAutoTable.finalY + 10;
+    doc.setFontSize(7); doc.setFont('helvetica','italic');
+    doc.text('* Direct attainment = 30% of Internal + 70% of External', margin, y);
+    doc.text('** Final Attainment = 80% of Direct + 20% of Indirect', margin, y + 10);
+  }
+
+  // ── PART 3: TERM WORK SECTION ───────────────────────────────────────────
+  // Only render if ANY student has Assignment-TW/Seminar/MicroProject marks (non-zero)
+  var hasTermWorkMarks = students.some(function(s) { return (s.twAssignment||0) + (s.seminar||0) + (s.microProject||0) > 0; });
+
+  // PAGE: Term Work — Assignment
+  if (hasTermWorkMarks && fHasTwAssign) {
+    doc.addPage();
+    y = drawHeader('Term Work — Assignment', 'Term Work');
+    var twAMax = students[0] ? (students[0].twAssignmentMax || 10) : 10;
+    // v16.26 Issue 5: per-CO attainment columns — same methodology as PRA/PDA.
+    var twAHead = ['SNo', 'Roll No.', 'Student Name', 'Marks (out of ' + twAMax + ')'];
+    for (var tac = 1; tac <= coCount; tac++) twAHead.push('CO' + tac + ' Level');
+    head = [twAHead];
+    body = students.map(function(s, i) {
+      var row = [String(i+1), String(s.roll||''), String(s.name||''), String(s.twAssignment||0)];
+      for (var tac2 = 1; tac2 <= coCount; tac2++) {
+        var taKey = 'CO' + tac2;
+        var taVal = s.twAssignmentCoAttainment ? (s.twAssignmentCoAttainment[taKey] || 0) : 0;
+        row.push(taVal.toFixed(2));
+      }
+      return row;
+    });
+    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
+      styles: {font:'helvetica', fontSize:6, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6, halign:'center'} });
+    y = doc.lastAutoTable.finalY + 14;
+    doc.setFontSize(7); doc.setFont('helvetica','bold');
+    var twAAvgLine = 'Average: ';
+    for (var tac3 = 1; tac3 <= coCount; tac3++) {
+      var ta3Key = 'CO' + tac3; var taSum = 0, taCnt = 0;
+      students.forEach(function(s) { if (s.twAssignmentCoAttainment && s.twAssignmentCoAttainment[ta3Key]) { taSum += s.twAssignmentCoAttainment[ta3Key]; taCnt++; } });
+      twAAvgLine += ta3Key + '=' + (taCnt > 0 ? (taSum/taCnt).toFixed(2) : '0') + '  ';
+    }
+    doc.text(twAAvgLine, margin, y);
+  }
+
+  // PAGE: Term Work — Seminar
+  if (hasTermWorkMarks && fHasSeminar) {
+    doc.addPage();
+    y = drawHeader('Term Work — Seminar', 'Term Work');
+    var semMax = students[0] ? (students[0].seminarMax || 10) : 10;
+    // v16.26 Issue 5: per-CO attainment columns — same methodology as PRA/PDA.
+    var semHead = ['SNo', 'Roll No.', 'Student Name', 'Marks (out of ' + semMax + ')'];
+    for (var sc = 1; sc <= coCount; sc++) semHead.push('CO' + sc + ' Level');
+    head = [semHead];
+    body = students.map(function(s, i) {
+      var row = [String(i+1), String(s.roll||''), String(s.name||''), String(s.seminar||0)];
+      for (var sc2 = 1; sc2 <= coCount; sc2++) {
+        var scKey = 'CO' + sc2;
+        var scVal = s.seminarCoAttainment ? (s.seminarCoAttainment[scKey] || 0) : 0;
+        row.push(scVal.toFixed(2));
+      }
+      return row;
+    });
+    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
+      styles: {font:'helvetica', fontSize:6, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6, halign:'center'} });
+    y = doc.lastAutoTable.finalY + 14;
+    doc.setFontSize(7); doc.setFont('helvetica','bold');
+    var semAvgLine = 'Average: ';
+    for (var sc3 = 1; sc3 <= coCount; sc3++) {
+      var sc3Key = 'CO' + sc3; var scSum = 0, scCnt = 0;
+      students.forEach(function(s) { if (s.seminarCoAttainment && s.seminarCoAttainment[sc3Key]) { scSum += s.seminarCoAttainment[sc3Key]; scCnt++; } });
+      semAvgLine += sc3Key + '=' + (scCnt > 0 ? (scSum/scCnt).toFixed(2) : '0') + '  ';
+    }
+    doc.text(semAvgLine, margin, y);
+  }
+
+  // PAGE: Term Work — Micro Project
+  if (hasTermWorkMarks && fHasMicroProj) {
+    doc.addPage();
+    y = drawHeader('Term Work — Micro Project', 'Term Work');
+    var mpMax = students[0] ? (students[0].microProjectMax || 15) : 15;
+    head = [['SNo', 'Roll No.', 'Student Name', 'Marks Obtained (out of ' + mpMax + ')', 'Attainment Level']];
+    body = students.map(function(s, i) {
+      return [String(i+1), String(s.roll||''), String(s.name||''), String(s.microProject||0), String(s.microProjectLevel||0)];
+    });
+    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
+  }
+
+  // PAGE: Term Work Master Marks Sheet — v12.84: columns dynamic, zero-weight omitted
+  if (hasTermWorkMarks) {
+    doc.addPage();
+    y = drawHeader('Term Work Master Marks Sheet', 'Term Work');
+    var twHeadArr = ['SNo', 'Roll No.', 'Name'];
+    if (fHasTwAssign) twHeadArr.push('Assignment');
+    if (fHasSeminar) twHeadArr.push('Seminar');
+    if (fHasMicroProj) twHeadArr.push('Micro Project');
+    twHeadArr.push('Internal Total', 'External', 'Grand Total');
+    head = [twHeadArr];
+    body = students.map(function(s, i) {
+      var row = [String(i+1), String(s.roll||''), String(s.name||'')];
+      if (fHasTwAssign) row.push(String(s.twAssignment||0));
+      if (fHasSeminar) row.push(String(s.seminar||0));
+      if (fHasMicroProj) row.push(String(s.microProject||0));
+      row.push(String(s.termWorkInternalTotal||0), String(s.twExt||0), String(s.termWorkTotal||0));
+      return row;
+    });
+    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
+  }
+  // ── END PART 3: TERM WORK SECTION ───────────────────────────────────────
+
+  // v16.30: Term Work CO Attainment + Final CO Attainment moved HERE (end of Part 3).
   // PAGE: Internal CO Attainment — Term Work — v12.84: dynamic columns
   if (foil.coAttainmentTermWork && foil.coAttainmentTermWork.length > 0) {
     doc.addPage();
-    y = drawHeader('CO Attainment from Term Work');
+    y = drawHeader('CO Attainment from Term Work', 'Term Work');
     var twCoHead = ['CO'];
     if (fHasTwAssign) twCoHead.push('Assignment Attainment');
     if (fHasSeminar) twCoHead.push('Seminar Attainment');
@@ -3755,52 +3948,13 @@ async function generateFoilPDF(foil) {
       return row;
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:7, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7} });
-  }
-
-  // v12.80: FINAL CO ATTAINMENT — separate tables per section
-  // PAGE: Final CO Attainment — Theory
-  if (foil.finalCOAttainmentTheory && foil.finalCOAttainmentTheory.length > 0) {
-    doc.addPage();
-    y = drawHeader('Final CO Attainment — Theory');
-    head = [['CO', 'Internal', 'External', 'Direct*', 'Indirect**', 'Final', 'Final %', 'Target %', 'Margin', 'Status']];
-    body = foil.finalCOAttainmentTheory.map(function(co) {
-      return [co.co||'', (co.internalAttainment||0).toFixed(2), (co.externalAttainment||0).toFixed(2),
-        (co.directAttainment||0).toFixed(2), (co.indirectAttainment||0).toFixed(2),
-        (co.finalAttainment||0).toFixed(2), (co.finalPct||0).toFixed(2) + '%',
-        (co.targetPct||0) + '%', (co.margin||0).toFixed(2), co.status||''];
-    });
-    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:6, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6} });
-    y = doc.lastAutoTable.finalY + 10;
-    doc.setFontSize(7); doc.setFont('helvetica','italic');
-    doc.text('* Direct attainment = 30% of Internal + 70% of External', margin, y);
-    doc.text('** Final Attainment = 80% of Direct + 20% of Indirect', margin, y + 10);
-  }
-
-  // PAGE: Final CO Attainment — Practical
-  if (foil.finalCOAttainmentPractical && foil.finalCOAttainmentPractical.length > 0) {
-    doc.addPage();
-    y = drawHeader('Final CO Attainment — Practical');
-    head = [['CO', 'Internal', 'External', 'Direct*', 'Indirect**', 'Final', 'Final %', 'Target %', 'Margin', 'Status']];
-    body = foil.finalCOAttainmentPractical.map(function(co) {
-      return [co.co||'', (co.internalAttainment||0).toFixed(2), (co.externalAttainment||0).toFixed(2),
-        (co.directAttainment||0).toFixed(2), (co.indirectAttainment||0).toFixed(2),
-        (co.finalAttainment||0).toFixed(2), (co.finalPct||0).toFixed(2) + '%',
-        (co.targetPct||0) + '%', (co.margin||0).toFixed(2), co.status||''];
-    });
-    doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:6, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6} });
-    y = doc.lastAutoTable.finalY + 10;
-    doc.setFontSize(7); doc.setFont('helvetica','italic');
-    doc.text('* Direct attainment = 30% of Internal + 70% of External', margin, y);
-    doc.text('** Final Attainment = 80% of Direct + 20% of Indirect', margin, y + 10);
+      styles: {font:'helvetica', fontSize:7, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:7, halign:'center'} });
   }
 
   // PAGE: Final CO Attainment — Term Work
   if (foil.finalCOAttainmentTermWork && foil.finalCOAttainmentTermWork.length > 0) {
     doc.addPage();
-    y = drawHeader('Final CO Attainment — Term Work');
+    y = drawHeader('Final CO Attainment — Term Work', 'Term Work');
     head = [['CO', 'Internal', 'External', 'Direct*', 'Indirect**', 'Final', 'Final %', 'Target %', 'Margin', 'Status']];
     body = foil.finalCOAttainmentTermWork.map(function(co) {
       return [co.co||'', (co.internalAttainment||0).toFixed(2), (co.externalAttainment||0).toFixed(2),
@@ -3809,12 +3963,17 @@ async function generateFoilPDF(foil) {
         (co.targetPct||0) + '%', (co.margin||0).toFixed(2), co.status||''];
     });
     doc.autoTable({ head: head, body: body, startY: y, margin: {left: margin, right: margin},
-      styles: {font:'helvetica', fontSize:6, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6} });
+      styles: {font:'helvetica', fontSize:6, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6, halign:'center'} });
     y = doc.lastAutoTable.finalY + 10;
     doc.setFontSize(7); doc.setFont('helvetica','italic');
     doc.text('* Direct attainment = 30% of Internal + 70% of External', margin, y);
     doc.text('** Final Attainment = 80% of Direct + 20% of Indirect', margin, y + 10);
   }
+
+  // ── SUMMARY SECTION (course-level PO-PSO) ───────────────────────────────
+  // v16.30: the six CO-Attainment / Final-CO-Attainment tables above were moved INTO their
+  // respective parts (Part 1 Theory, Part 2 Practical, Part 3 Term Work) so the foil is three
+  // sequential parts. Only the course-wide PO-PSO landscape page remains in this summary block.
 
   // PAGE: PO-PSO Attainment (if cosArray available)
   // v12.80: Complete rewrite — landscape mode, show all POs defined for the
@@ -3841,7 +4000,7 @@ async function generateFoilPDF(foil) {
     ly += 12;
     doc.setFont('helvetica', 'normal');
     doc.text('Semester: ' + semester, landMargin, ly);
-    doc.text('Batch: ' + batch, landPageW - landMargin, ly, { align: 'right' });
+    doc.text('Session: ' + displaySession, landPageW - landMargin, ly, { align: 'right' });
     ly += 11;
     doc.text('Subject Name: ' + courseName, landMargin, ly);
     doc.text('Subject Code: ' + courseCode, landPageW - landMargin, ly, { align: 'right' });
@@ -3903,7 +4062,7 @@ async function generateFoilPDF(foil) {
     poBody.push(pctRow);
 
     doc.autoTable({ head: poHead, body: poBody, startY: ly, margin: {left: landMargin, right: landMargin},
-      styles: {font:'helvetica', fontSize:6, cellPadding:2}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6},
+      styles: {font:'helvetica', fontSize:6, cellPadding:2, halign:'center'}, headStyles: {fillColor:[26,58,92], textColor:255, fontSize:6, halign:'center'},
       columnStyles: { 0: {cellWidth: 25}, 1: {cellWidth: 140} } });
 
     // Add formula text
@@ -3953,8 +4112,16 @@ async function generateMarksFoil() {
   if (!courseCode) { showToast('Select a course first'); return; }
   const semester = courseSel?.selectedOptions[0]?.dataset.semester || '';
   const branch = courseSel?.selectedOptions[0]?.dataset.branch || '';
-  const batch = prompt('Enter batch (e.g. 2024-27):', '2024-27');
-  if (!batch) return;
+  // v16.24: NO batch popup. Auto-derive the academic year from today's date so the foil
+  //   always uses the current session (e.g. Dec 2026 → "2026-27"). The Odd/Even prefix is
+  //   added server-side in foil.displaySession. resolveSession() then turns this year into
+  //   the session used to read marks (with the v16.22 latest-attempt fallback, a year-only
+  //   "2026-27" still matches a saved cell whose session is "2026-27" or is recovered via
+  //   fallback).
+  var _now = new Date();
+  var _y = _now.getFullYear();
+  var _m = _now.getMonth(); // 0-11
+  var batch = (_m >= 6) ? (_y + '-' + String(_y + 1).slice(-2)) : ((_y - 1) + '-' + String(_y).slice(-2));
 
   // v12.14: Read the consolidated-foil checkbox ONCE
   const buildConsolidated = !!document.getElementById('fac-marks-build-consolidated')?.checked;
@@ -4101,7 +4268,7 @@ async function generateMarksFoil() {
       consDocPdf.text('Government Polytechnic Munger', 36, 36);
       consDocPdf.setFontSize(10);
       consDocPdf.text(fr2.foil.course.courseName + ' (' + fr2.foil.course.courseCode + ')', 36, 52);
-      consDocPdf.text('Sem: ' + fr2.foil.semester + ' | Branch: ' + fr2.foil.branch + ' | Batch: ' + batch, 36, 64);
+      consDocPdf.text('Sem: ' + fr2.foil.semester + ' | Branch: ' + fr2.foil.branch + ' | Session: ' + (fr2.foil.displaySession || batch), 36, 64);
       // Student marks table
       var sHead2 = [['SNo','Roll','Name','CT1','CT2','CT3','CT4','Ext','Total','Result']];
       var sBody2 = (fr2.foil.students || []).map(function(s, i) {
@@ -4709,8 +4876,6 @@ async function ensurePdfLoaded() {
     document.head.appendChild(s1);
   });
 }
-async function ensureDocxLoaded() { return await ensurePdfLoaded(); }
-
 let currentRole = null;
 
 function showToast(msg) {
@@ -4797,6 +4962,7 @@ const _tabLoaders = {
   'admin-tab-students': () => { loadPendingStudents(); loadSemesterUpdateRequests(); loadProfileUpdateRequests(); },
   'admin-tab-notices':  () => loadAdminNotices(),
   'admin-tab-feedback': () => loadAdminFeedbackSummary(),
+  'admin-tab-reports':  () => loadAdminReports(),
   'admin-tab-semester': () => loadSemesterManagement(),
   'admin-tab-profile':  () => loadAdminProfile()
 };
@@ -5306,12 +5472,6 @@ document.getElementById('btn-admin-logout').addEventListener('click', () => {
   currentRole = null;
 });
 
-// Show the Add form (no faculty selected)
-async function showAddFacultyForm() {
-  _editingFacultyId = null;
-  await renderFacultyForm(null);
-}
-
 // Show the Edit form for an existing faculty
 async function showEditFacultyForm(facultyId) {
   // Fetch fresh data so we get the current responsibilities
@@ -5733,28 +5893,6 @@ async function saveFacultyForm() {
   await loadAdminFacultyList();
 }
 
-// ── Delete (hard remove) faculty ────────────────────────────────────────────
-function askDeleteFaculty(facultyId, name) {
-  const bar = document.getElementById('confirm-del-' + facultyId);
-  if (bar) bar.classList.add('visible');
-}
-function cancelDeleteFaculty(facultyId) {
-  const bar = document.getElementById('confirm-del-' + facultyId);
-  if (bar) bar.classList.remove('visible');
-}
-async function confirmDeleteFaculty(facultyId) {
-  const r = await apiCall('deleteFaculty', {
-    facultyId: facultyId,
-    deletedBy: (currentUser && currentUser.adminId) || 'admin'
-  });
-  if (!r.success) {
-    showToast('Delete failed: ' + (r.error || 'unknown'));
-    return;
-  }
-  showToast('Faculty deleted (' + (r.cascadedRows || 0) + ' related rows removed)');
-  await loadAdminFacultyList();
-}
-
 // ── Remove responsibilities ─────────────────────────────────────────────────
 async function removeOneResponsibility(facultyId, respId) {
   const r = await apiCall('removeResponsibility', {
@@ -5784,30 +5922,6 @@ async function removeAllResponsibilitiesFor(facultyId) {
     await loadAdminFacultyList();
   }
 }
-
-// Bootstrapping: when admin logs in, fetch catalog + faculty list
-async function bootstrapAdminFaculty() {
-  // Fetch the responsibility catalog once (with fallback)
-  try {
-    const cat = await apiCall('getResponsibilityCatalog', {});
-    if (cat.success && cat.catalog && cat.catalog.length > 0) {
-      _respCatalog = cat.catalog;
-    } else {
-      _respCatalog = _FALLBACK_RESPONSIBILITY_CATALOG.slice();
-    }
-  } catch(e) {
-    _respCatalog = _FALLBACK_RESPONSIBILITY_CATALOG.slice();
-    console.error('Failed to load responsibility catalog:', e);
-  }
-  // Render the list
-  await loadAdminFacultyList();
-  // Wire toolbar buttons
-  const addBtn = document.getElementById('btn-show-add-faculty');
-  if (addBtn) addBtn.addEventListener('click', showAddFacultyForm);
-  const refBtn = document.getElementById('btn-refresh-faculty-list');
-  if (refBtn) refBtn.addEventListener('click', loadAdminFacultyList);
-}
-
 
 // ──────────────────────────────────────────────────────────────────────────
 // STUDENT REGISTRATION WIZARD
@@ -6286,7 +6400,8 @@ async function loadStudentFeedbackTab() {
   // v12.80: Use eligibility[cc].tlSubmitted as PRIMARY source of truth.
   // getStudentFeedbackStatus was REWRITTEN in GS to correctly read the
   // feedbackMatrix JSON — so tlSubmitted is now accurate.
-  // ONE-TIME submission: no Edit button, just "✓ Submitted" badge.
+  // v16.30: re-fill enabled — backend submitCourseFeedback now UPSERTs, so show an
+  // "Edit Feedback" button next to the ✓ Submitted badge (the student may re-submit).
   if (wrap) {
     wrap.innerHTML = courses.map(c => {
       const cc = String(c.courseCode || '').toUpperCase();
@@ -6296,7 +6411,8 @@ async function loadStudentFeedbackTab() {
         _studentFeedbackSubmittedSet[cc] === true;
       var actionHtml;
       if (submitted) {
-        actionHtml = '<span class="badge-submitted">✓ Submitted</span>';
+        actionHtml = '<span class="badge-submitted">✓ Submitted</span>' +
+          ` <button class="btn btn-secondary btn-sm" style="margin-left:8px" onclick="openFeedbackForm('${escapeAttr(c.courseCode)}','${escapeAttr(c.facultyId || '')}','${escapeAttr(c.semester || '')}','${escapeAttr(c.branch || '')}','${escapeAttr(c.courseName || '')}')">✎ Edit Feedback</button>`;
       } else if (e.feedbackOpen) {
         actionHtml = `<button class="btn btn-primary btn-sm" onclick="openFeedbackForm('${escapeAttr(c.courseCode)}','${escapeAttr(c.facultyId || '')}','${escapeAttr(c.semester || '')}','${escapeAttr(c.branch || '')}','${escapeAttr(c.courseName || '')}')">Give Feedback</button>`;
       } else {
@@ -6478,7 +6594,8 @@ async function loadStudentCoFeedbackTab() {
 
   // 4. Render list — v12.54: per-course window check
   // v12.80: Use eligibility[cc].coSubmitted as PRIMARY source of truth.
-  // ONE-TIME submission: no Edit button, just "✓ Submitted" badge.
+  // v16.30: re-fill enabled — backend submitCoFeedback now UPSERTs, so show an "Edit CO
+  // Feedback" button next to the ✓ Submitted badge (the student may re-submit).
   if (wrap) {
     wrap.innerHTML = courses.map(function(c) {
       var cc = String(c.courseCode || '').toUpperCase();
@@ -6486,14 +6603,19 @@ async function loadStudentCoFeedbackTab() {
       var submitted = e.coSubmitted === true ||
         _studentCoFeedbackSubmittedSet[c.courseCode] === true ||
         _studentCoFeedbackSubmittedSet[cc] === true;
-      var actionHtml;
-      if (submitted) {
-        actionHtml = '<span class="badge-submitted">✓ Submitted</span>';
-      } else if (e.feedbackOpen) {
-        actionHtml = '<button class="btn btn-primary btn-sm" onclick="openCoFeedbackForm(' +
+      var coBtn = '<button class="btn btn-primary btn-sm" onclick="openCoFeedbackForm(' +
           '\'' + escapeAttr(c.courseCode) + '\',\'' + escapeAttr(c.courseName || '') + '\',' +
           '\'' + escapeAttr(c.semester || '') + '\',\'' + escapeAttr(c.branch || '') + '\',' +
-          '\'' + escapeAttr(c.facultyId || '') + '\')">Rate COs</button>';
+          '\'' + escapeAttr(c.facultyId || '') + '\')">';
+      var actionHtml;
+      if (submitted) {
+        actionHtml = '<span class="badge-submitted">✓ Submitted</span>' +
+          ' <button class="btn btn-secondary btn-sm" style="margin-left:8px" onclick="openCoFeedbackForm(' +
+          '\'' + escapeAttr(c.courseCode) + '\',\'' + escapeAttr(c.courseName || '') + '\',' +
+          '\'' + escapeAttr(c.semester || '') + '\',\'' + escapeAttr(c.branch || '') + '\',' +
+          '\'' + escapeAttr(c.facultyId || '') + '\')">✎ Edit CO Feedback</button>';
+      } else if (e.feedbackOpen) {
+        actionHtml = coBtn + 'Rate COs</button>';
       } else {
         actionHtml = '<span class="badge badge-pending">Awaiting CT4 Marks</span>';
       }
@@ -7641,12 +7763,6 @@ function renderFeedbackSummaryTable(wrap, summary, questions, showFaculty) {
   `;
 }
 
-// ── Bootstrap: ensure feedback questions are loaded on dashboard open ─────
-async function bootstrapFeedbackSystem() {
-  await ensureFeedbackQuestions();
-}
-
-
 // ──────────────────────────────────────────────────────────────────────────
 // SHARED HELPERS — capitalize + date formatting
 // ──────────────────────────────────────────────────────────────────────────
@@ -7709,11 +7825,6 @@ function formatDateDDMMYYYY(value) {
   const yyyy = d.getFullYear();
   return dd + '/' + mm + '/' + yyyy;
 }
-
-// Format a date for DISPLAY (used in templates). Returns the formatted string
-// for valid dates, or '—' for empty/invalid. Same as formatDateDDMMYYYY but
-// with a clearer name for template readability.
-function dispDate(value) { return formatDateDDMMYYYY(value); }
 
 // ──────────────────────────────────────────────────────────────────────────
 // Wire capitalize + district validation into the registration wizard
@@ -7840,6 +7951,265 @@ async function exportRegisteredStudentsDocx() {
   showToast('Exported: '+a.download);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// v15.1 NEW: Admin Reports — Semester Pass Report + Degree Completion Report
+// + Alumni Promotion. Mirrors the loadSemesterManagement / exportRegisteredStudentsDocx
+// patterns (apiCall → render; ensurePdfLoaded → jsPDF → autoTable → blob download).
+// ═══════════════════════════════════════════════════════════════════════════════
+
+var _semesterPassReportData = [];
+var _degreeCompletionReportData = [];
+
+async function loadAdminReports() {
+  // Light-touch loader: just clears the panels so the admin sees the filters.
+  // Reports are generated on button click to avoid heavy loads on tab open.
+  var passTbl = document.getElementById('admin-pass-rpt-table');
+  var degTbl = document.getElementById('admin-deg-rpt-table');
+  if (passTbl) passTbl.innerHTML = '<div style="color:var(--gray-400);padding:12px;text-align:center">Click "Generate Report" to load.</div>';
+  if (degTbl) degTbl.innerHTML = '<div style="color:var(--gray-400);padding:12px;text-align:center">Click "Generate Report" to load.</div>';
+  var passSum = document.getElementById('admin-pass-rpt-summary');
+  var degSum = document.getElementById('admin-deg-rpt-summary');
+  if (passSum) passSum.innerHTML = '';
+  if (degSum) degSum.innerHTML = '';
+}
+
+async function loadSemesterPassReport() {
+  var branch = document.getElementById('admin-pass-rpt-branch')?.value || '';
+  var sem = document.getElementById('admin-pass-rpt-sem')?.value || '';
+  var wrap = document.getElementById('admin-pass-rpt-table');
+  var sumEl = document.getElementById('admin-pass-rpt-summary');
+  if (!wrap) return;
+  wrap.innerHTML = '<div style="color:var(--gray-400);padding:18px;text-align:center">Loading report…</div>';
+  try {
+    var r = await apiCall('getSemesterPassReport', { branch: branch, semesterOfAdmission: sem });
+    if (!r.success) {
+      wrap.innerHTML = '<div class="alert alert-danger">Failed: ' + escapeHtml(r.error || 'unknown') + '</div>';
+      return;
+    }
+    _semesterPassReportData = r.rows || [];
+    var s = r.summary || {};
+    if (sumEl) {
+      sumEl.innerHTML = '<div class="alert alert-info" style="font-size:13px">' +
+        '<strong>Session:</strong> ' + escapeHtml(r.session || 'current') + ' &nbsp; | &nbsp; ' +
+        '<strong>Total Students:</strong> ' + (s.total || 0) + ' &nbsp; | &nbsp; ' +
+        '<strong>Passed:</strong> ' + (s.passed || 0) + ' &nbsp; | &nbsp; ' +
+        '<strong>Failed:</strong> ' + (s.failed || 0) + ' &nbsp; | &nbsp; ' +
+        '<strong>In Progress:</strong> ' + (s.inProgress || 0) + ' &nbsp; | &nbsp; ' +
+        '<strong>Pass %:</strong> ' + (s.passPct || 0) + '%' +
+        '</div>';
+    }
+    if (_semesterPassReportData.length === 0) {
+      wrap.innerHTML = '<div style="color:var(--gray-400);padding:18px;text-align:center">No students found for the selected filters.</div>';
+      return;
+    }
+    var html = '<table class="data-table" style="width:100%;font-size:12px"><thead><tr>' +
+      '<th>#</th><th>Roll No</th><th>Name</th><th>Branch</th><th>Sem</th>' +
+      '<th>Total Courses</th><th>Passed</th><th>Failed</th><th>In Progress</th>' +
+      '<th>Failed Courses</th><th>Result</th><th>Grade</th>' +
+      '</tr></thead><tbody>';
+    _semesterPassReportData.forEach(function(st, i) {
+      var resColor = st.result === 'PASSED' ? 'var(--success)' : (st.result === 'FAILED' ? 'var(--danger)' : 'var(--gold)');
+      html += '<tr>' +
+        '<td>' + (i + 1) + '</td>' +
+        '<td>' + escapeHtml(st.rollNo) + '</td>' +
+        '<td>' + escapeHtml(st.name) + '</td>' +
+        '<td>' + escapeHtml(st.branch) + '</td>' +
+        '<td>' + escapeHtml(st.semesterOfAdmission) + '</td>' +
+        '<td>' + st.totalCourses + '</td>' +
+        '<td>' + st.passed + '</td>' +
+        '<td>' + st.failed + '</td>' +
+        '<td>' + st.inProgress + '</td>' +
+        '<td style="font-size:11px">' + escapeHtml(st.failedCourses || '-') + '</td>' +
+        '<td><strong style="color:' + resColor + '">' + escapeHtml(st.result) + '</strong></td>' +
+        '<td>' + escapeHtml(st.grade) + '</td>' +
+        '</tr>';
+    });
+    html += '</tbody></table>';
+    wrap.innerHTML = html;
+    showToast('Loaded ' + _semesterPassReportData.length + ' students');
+  } catch (e) {
+    wrap.innerHTML = '<div class="alert alert-danger">Error: ' + escapeHtml(e.message) + '</div>';
+  }
+}
+
+async function loadDegreeCompletionReport() {
+  var branch = document.getElementById('admin-deg-rpt-branch')?.value || '';
+  var wrap = document.getElementById('admin-deg-rpt-table');
+  var sumEl = document.getElementById('admin-deg-rpt-summary');
+  if (!wrap) return;
+  wrap.innerHTML = '<div style="color:var(--gray-400);padding:18px;text-align:center">Loading report…</div>';
+  try {
+    var r = await apiCall('getDegreeCompletionReport', { branch: branch });
+    if (!r.success) {
+      wrap.innerHTML = '<div class="alert alert-danger">Failed: ' + escapeHtml(r.error || 'unknown') + '</div>';
+      return;
+    }
+    _degreeCompletionReportData = r.rows || [];
+    var s = r.summary || {};
+    if (sumEl) {
+      sumEl.innerHTML = '<div class="alert alert-info" style="font-size:13px">' +
+        '<strong>Total Alumni:</strong> ' + (s.totalAlumni || 0) + ' &nbsp; | &nbsp; ' +
+        '<strong>Completion Sessions:</strong> ' + (s.sessions || 0) +
+        '</div>';
+    }
+    if (_degreeCompletionReportData.length === 0) {
+      wrap.innerHTML = '<div style="color:var(--gray-400);padding:18px;text-align:center">No alumni found. Promote students to alumni first (see below).</div>';
+      return;
+    }
+    var html = '';
+    _degreeCompletionReportData.forEach(function(sess) {
+      html += '<div style="margin-bottom:16px">';
+      html += '<div style="font-weight:600;font-size:14px;padding:6px 10px;background:var(--primary);color:#fff;border-radius:4px">' +
+        escapeHtml(sess.session) + ' — ' + sess.count + ' student(s)</div>';
+      html += '<table class="data-table" style="width:100%;font-size:12px;margin-top:4px"><thead><tr>' +
+        '<th>#</th><th>Roll No</th><th>Name</th><th>Branch</th><th>Sem Adm</th><th>Year</th>' +
+        '</tr></thead><tbody>';
+      sess.students.forEach(function(st, i) {
+        html += '<tr>' +
+          '<td>' + (i + 1) + '</td>' +
+          '<td>' + escapeHtml(st.rollNo) + '</td>' +
+          '<td>' + escapeHtml(st.name) + '</td>' +
+          '<td>' + escapeHtml(st.branch) + '</td>' +
+          '<td>' + escapeHtml(st.semesterOfAdmission) + '</td>' +
+          '<td>' + escapeHtml(st.year) + '</td>' +
+          '</tr>';
+      });
+      html += '</tbody></table></div>';
+    });
+    wrap.innerHTML = html;
+    showToast('Loaded ' + (s.totalAlumni || 0) + ' alumni across ' + (s.sessions || 0) + ' sessions');
+  } catch (e) {
+    wrap.innerHTML = '<div class="alert alert-danger">Error: ' + escapeHtml(e.message) + '</div>';
+  }
+}
+
+async function exportSemesterPassReportPDF() {
+  if (_semesterPassReportData.length === 0) {
+    showToast('Generate the report first');
+    return;
+  }
+  var ok = await ensurePdfLoaded();
+  if (!ok || typeof window.jspdf === 'undefined') { showToast('Failed to load PDF library'); return; }
+  var jsPDF = window.jspdf.jsPDF;
+  var branchSel = document.getElementById('admin-pass-rpt-branch');
+  var semSel = document.getElementById('admin-pass-rpt-sem');
+  var branchCode = (branchSel && branchSel.value) ? String(branchSel.value).trim().toUpperCase() : 'ALL';
+  var sem = (semSel && semSel.value) ? String(semSel.value).trim() : 'ALL';
+  var branchNames = {CE:'Civil Engineering',CSE:'Computer Science and Engineering',EE:'Electrical Engineering',EC:'Electronics Engineering',FTS:'Fire Technology and Safety',ME:'Mechanical Engineering'};
+  var deptName = branchNames[branchCode] || 'All Departments';
+  var doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+  var pageW = doc.internal.pageSize.getWidth(), pageH = doc.internal.pageSize.getHeight(), margin = 30;
+  var logoSize = 40;
+  doc.setFont('helvetica','bold'); doc.setFontSize(14);
+  var titleText='Government Polytechnic Munger', titleW=doc.getTextWidth(titleText);
+  doc.setFont('helvetica','normal'); doc.setFontSize(11);
+  var deptText='Department of '+deptName, deptW=doc.getTextWidth(deptText);
+  var blockW=logoSize+6+Math.max(titleW,deptW), logoX=(pageW-blockW)/2;
+  try { doc.addImage('data:image/jpeg;base64,'+GPM_LOGO_B64,'JPEG',logoX,22,logoSize,logoSize); } catch(e){}
+  var textX=logoX+logoSize+6;
+  doc.setFont('helvetica','bold'); doc.setFontSize(14); doc.text(titleText,textX,38);
+  doc.setFont('helvetica','normal'); doc.setFontSize(11); doc.text(deptText,textX,54);
+  doc.setFont('helvetica','bold'); doc.setFontSize(12);
+  doc.text('Semester Pass Report',pageW/2,80,{align:'center'});
+  doc.setFont('helvetica','normal'); doc.setFontSize(10);
+  doc.text('Branch: '+(branchCode==='ALL'?'All Branches':branchCode)+'   |   Semester: '+sem+'   |   Total Students: '+_semesterPassReportData.length,pageW/2,96,{align:'center'});
+  var head=[['S.No','Roll No','Name','Branch','Sem','Total','Passed','Failed','In Prog','Failed Courses','Result','Grade']];
+  var body=_semesterPassReportData.map(function(s,i){return [String(i+1),s.rollNo||'',s.name||'',s.branch||'',String(s.semesterOfAdmission||''),String(s.totalCourses||0),String(s.passed||0),String(s.failed||0),String(s.inProgress||0),s.failedCourses||'-',s.result||'',s.grade||''];});
+  doc.autoTable({head:head,body:body,startY:110,margin:{left:margin,right:margin},styles:{font:'helvetica',fontSize:8,cellPadding:3,overflow:'linebreak',textColor:[0,0,0]},headStyles:{fillColor:[0,0,0],textColor:[255,255,255],fontStyle:'bold',halign:'center'},alternateRowStyles:{fillColor:[245,245,245]},
+    didDrawPage:function(){var page=doc.internal.getNumberOfPages();doc.setFont('helvetica','normal');doc.setFontSize(8);doc.setTextColor(120);doc.text('Page '+page,pageW-margin,pageH-12,{align:'right'});doc.text('Generated by GPM Academic Portal',margin,pageH-12);doc.setTextColor(0);}});
+  var blob=doc.output('blob'); var url=URL.createObjectURL(blob); var a=document.createElement('a');
+  a.href=url; a.download='Semester_Pass_Report_'+(branchCode==='ALL'?'All':branchCode)+'_Sem'+sem+'.pdf';
+  document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+  showToast('Exported: '+a.download);
+}
+
+async function exportDegreeCompletionReportPDF() {
+  if (_degreeCompletionReportData.length === 0) {
+    showToast('Generate the report first');
+    return;
+  }
+  var ok = await ensurePdfLoaded();
+  if (!ok || typeof window.jspdf === 'undefined') { showToast('Failed to load PDF library'); return; }
+  var jsPDF = window.jspdf.jsPDF;
+  var branchSel = document.getElementById('admin-deg-rpt-branch');
+  var branchCode = (branchSel && branchSel.value) ? String(branchSel.value).trim().toUpperCase() : 'ALL';
+  var branchNames = {CE:'Civil Engineering',CSE:'Computer Science and Engineering',EE:'Electrical Engineering',EC:'Electronics Engineering',FTS:'Fire Technology and Safety',ME:'Mechanical Engineering'};
+  var deptName = branchNames[branchCode] || 'All Departments';
+  var doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+  var pageW = doc.internal.pageSize.getWidth(), pageH = doc.internal.pageSize.getHeight(), margin = 30;
+  var logoSize = 40;
+  doc.setFont('helvetica','bold'); doc.setFontSize(14);
+  var titleText='Government Polytechnic Munger', titleW=doc.getTextWidth(titleText);
+  doc.setFont('helvetica','normal'); doc.setFontSize(11);
+  var deptText='Department of '+deptName, deptW=doc.getTextWidth(deptText);
+  var blockW=logoSize+6+Math.max(titleW,deptW), logoX=(pageW-blockW)/2;
+  try { doc.addImage('data:image/jpeg;base64,'+GPM_LOGO_B64,'JPEG',logoX,22,logoSize,logoSize); } catch(e){}
+  var textX=logoX+logoSize+6;
+  doc.setFont('helvetica','bold'); doc.setFontSize(14); doc.text(titleText,textX,38);
+  doc.setFont('helvetica','normal'); doc.setFontSize(11); doc.text(deptText,textX,54);
+  doc.setFont('helvetica','bold'); doc.setFontSize(12);
+  doc.text('Degree Completion Report (Alumni)',pageW/2,80,{align:'center'});
+  doc.setFont('helvetica','normal'); doc.setFontSize(10);
+  var totalAlumni = _degreeCompletionReportData.reduce(function(a,s){return a+s.count;},0);
+  doc.text('Branch: '+(branchCode==='ALL'?'All Branches':branchCode)+'   |   Sessions: '+_degreeCompletionReportData.length+'   |   Total Alumni: '+totalAlumni,pageW/2,96,{align:'center'});
+  var head=[['Session','S.No','Roll No','Name','Branch','Sem Adm','Year']];
+  var body=[];
+  _degreeCompletionReportData.forEach(function(sess){
+    sess.students.forEach(function(st,i){
+      body.push([sess.session||'',String(i+1),st.rollNo||'',st.name||'',st.branch||'',String(st.semesterOfAdmission||''),String(st.year||'')]);
+    });
+  });
+  doc.autoTable({head:head,body:body,startY:110,margin:{left:margin,right:margin},styles:{font:'helvetica',fontSize:8,cellPadding:3,overflow:'linebreak',textColor:[0,0,0]},headStyles:{fillColor:[0,0,0],textColor:[255,255,255],fontStyle:'bold',halign:'center'},alternateRowStyles:{fillColor:[245,245,245]},
+    didDrawPage:function(){var page=doc.internal.getNumberOfPages();doc.setFont('helvetica','normal');doc.setFontSize(8);doc.setTextColor(120);doc.text('Page '+page,pageW-margin,pageH-12,{align:'right'});doc.text('Generated by GPM Academic Portal',margin,pageH-12);doc.setTextColor(0);}});
+  var blob=doc.output('blob'); var url=URL.createObjectURL(blob); var a=document.createElement('a');
+  a.href=url; a.download='Degree_Completion_Report_'+(branchCode==='ALL'?'All':branchCode)+'.pdf';
+  document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+  showToast('Exported: '+a.download);
+}
+
+// v15.1: Promote a student to alumni (wires the previously button-less
+// setStudentAlumni backend function to an admin UI action).
+async function promoteStudentToAlumni() {
+  var rollInput = document.getElementById('admin-promote-roll');
+  var roll = (rollInput && rollInput.value || '').trim().toUpperCase();
+  var result = document.getElementById('admin-promote-result');
+  if (!result) return;
+  if (!roll) { result.innerHTML = '<div class="alert alert-danger">Enter a roll number.</div>'; return; }
+  if (!confirm('Promote ' + roll + ' to alumni?\n\nThis will:\n• Copy their marks to the AlumniMarks sheet\n• Stamp the degree-completion session\n• Remove their row from the active Marks sheet\n• Set their status to ALUMNI\n\nThis action is irreversible.')) return;
+  result.innerHTML = '<div style="color:var(--gray-400);padding:12px">Promoting…</div>';
+  try {
+    var r = await apiCall('setStudentAlumni', { rollNo: roll, adminId: (window.currentUser && window.currentUser.adminId) || 'admin' });
+    if (r && r.success) {
+      result.innerHTML = '<div class="alert alert-success"><strong>✓ Promoted.</strong> ' + escapeHtml(rollNo_safe(roll)) + ' is now an alumni. Marks archived to AlumniMarks.</div>';
+      if (rollInput) rollInput.value = '';
+      showToast('Student promoted to alumni');
+    } else {
+      result.innerHTML = '<div class="alert alert-danger">Failed: ' + escapeHtml((r && r.error) || 'unknown') + '</div>';
+    }
+  } catch (e) {
+    result.innerHTML = '<div class="alert alert-danger">Error: ' + escapeHtml(e.message) + '</div>';
+  }
+}
+function rollNo_safe(r) { return r; }
+
+// v16.8: Rebuild the "registeredCourses" matrix column in the Students sheet for
+// ALL students. Reads the Marks sheet (where courses are stored as columns) and
+// writes a multi-line matrix: "Semester: X | Branch: CE\nEE101 | Electrical Circuits\n..."
+async function rebuildRegisteredCourses() {
+  if (!confirm('Rebuild the Registered Courses matrix for ALL students?\nThis reads the Marks sheet and updates the "registeredCourses" column in the Students sheet.')) return;
+  try {
+    showToast('Rebuilding registered courses matrix...');
+    const r = await apiCall('rebuildRegisteredCourses', {});
+    if (r && r.success) {
+      showToast('✓ Rebuilt registered courses matrix for ' + (r.count || 0) + ' students. Open the Students sheet to see the new column.', 'success');
+    } else {
+      showToast('✗ Rebuild failed: ' + (r && r.error ? r.error : 'unknown error'), 'error');
+    }
+  } catch (e) {
+    showToast('✗ Error: ' + e.message, 'error');
+  }
+}
+
 async function loadPendingStudents() {
   try {
 
@@ -7919,7 +8289,7 @@ async function approvePending(pendingId) {
     showToast('Approve failed: ' + (r.error || 'unknown'));
     return;
   }
-  showToast('Student approved');
+  showToast(r.message || 'Student approved');
   await loadPendingStudents();
 }
 
@@ -8014,7 +8384,12 @@ async function approveSemesterUpdateUI(roll) {
     showToast('Approve failed: ' + (r.error || 'unknown'));
     return;
   }
-  showToast('Semester approved + courses auto-registered for ' + roll);
+  // v16.3: Show diagnostic info from the applied result
+  var applied = r.applied || {};
+  var regCount = (applied.registered !== undefined) ? applied.registered :
+                 (applied.action === 'PROMOTION' ? 'courses registered' : 'n/a');
+  showToast('Semester approved for ' + roll + '. Auto-registered ' + regCount + ' course(s).' +
+            (applied.action ? ' (' + applied.action + ')' : ''));
   await loadSemesterUpdateRequests();
 }
 
@@ -8511,10 +8886,6 @@ async function loadAdminTimetable() {
   }
 }
 
-// v12.22: exportTimetableDOCX now just calls exportTimetablePDF (docx removed)
-async function exportTimetableDOCX() {
-  return await exportTimetablePDF();
-}
 // ORIGINAL DOCX VERSION (disabled in v12.22):
 // (original docx version of exportTimetableDOCX removed in v12.22)
 
@@ -8753,170 +9124,6 @@ async function exportTimetablePDF() {
   var fileName = 'Class_Routine_' + hdr.branch + '_Sem' + hdr.semester + '_' + (hdr.batch||'').replace(/[^0-9-]/g,'') + '.pdf';
   doc.save(fileName);
   showToast('Exported: ' + fileName);
-}
-
-async function showAddTimetableSlotForm() {
-  const wrap = document.getElementById('admin-tt-form-container');
-  if (!wrap) return;
-  const fRes = await apiCall('getAllFaculty', {});
-  const facultyOpts = (fRes.success ? fRes.faculty : [])
-    .map(f => `<option value="${escapeAttr(f.facultyId)}">${escapeHtml(f.facultyId)} — ${escapeHtml(f.name)}</option>`).join('');
-  const cRes = await apiCall('getAllCourses', {});
-  const courseOpts = (cRes.success ? cRes.courses : [])
-    .map(c => `<option value="${escapeAttr(c.courseCode)}" data-semester="${escapeAttr(c.semester)}" data-branch="${escapeAttr(c.department)}" data-course-type="${escapeAttr(c.courseType||'Theory')}">${escapeHtml(c.courseCode)} — ${escapeHtml(c.courseName||'')} [${escapeHtml(c.courseType||'Theory')}]</option>`).join('');
-
-  wrap.innerHTML = `
-    <div class="faculty-form-card">
-      <div class="form-title">Add Timetable Slot</div>
-      <div class="alert alert-info">
-        Slot assignment rules based on course type:
-        <ul style="margin:6px 0 0 18px">
-          <li><strong>Theory</strong> course → pick 1 lecture slot (A/B/C/D/E/F/S)</li>
-          <li><strong>Practical</strong> course → pick 1 practical slot (M/N/O/P/F/S)</li>
-          <li><strong>Theory + Practical</strong> → pick 1 lecture slot AND 1 practical slot</li>
-        </ul>
-        Each slot auto-creates 1-3 timetable rows (one per day+time it covers).
-        <br>F and S are flexible slots (can host either); S is typically for Sports/Yoga.
-      </div>
-      <div class="form-row">
-        <div class="field"><label>Semester <span class="req">*</span></label>
-          <select id="tt-semester">
-            <option value="1">1</option><option value="2">2</option>
-            <option value="3">3</option><option value="4">4</option>
-            <option value="5">5</option><option value="6">6</option>
-          </select>
-        </div>
-        <div class="field"><label>Branch <span class="req">*</span></label>
-          <select id="tt-branch">
-            <option value="CE">CE</option><option value="CSE">CSE</option>
-            <option value="EE">EE</option><option value="EC">EC</option>
-            <option value="ME">ME</option><option value="FTS">FTS</option>
-          </select>
-        </div>
-      </div>
-      <div class="form-row">
-        <div class="field"><label>Course <span class="req">*</span></label>
-          <select id="tt-course" onchange="onTtCourseChange()">${courseOpts}</select>
-        </div>
-        <div class="field"><label>Faculty <span class="req">*</span></label>
-          <select id="tt-faculty">${facultyOpts}</select>
-        </div>
-      </div>
-      <div class="form-row">
-        <div class="field"><label>Room No</label>
-          <input type="text" id="tt-room" placeholder="e.g. L-101">
-        </div>
-        <div class="field" id="tt-course-type-display"></div>
-      </div>
-      <div class="form-row" id="tt-lecture-slot-row">
-        <div class="field"><label>Lecture Slot <span class="req">*</span> <span style="font-size:10px;color:var(--gray-400)">(A/B/C/D/E/F/S)</span></label>
-          <select id="tt-lecture-slot">
-            <option value="">— Select Lecture Slot —</option>
-            <option value="A">A (Mon 10:00-11:00 AM, Tue 02:00-03:00 PM, Thu 10:00-11:00 AM)</option>
-            <option value="B">B (Tue 10:00-11:00 AM, Wed 02:00-03:00 PM, Fri 10:00-11:00 AM)</option>
-            <option value="C">C (Wed 10:00-11:00 AM, Thu 02:00-03:00 PM, Sat 10:00-11:00 AM)</option>
-            <option value="D">D (Tue 12:00-01:00 PM, Fri 02:00-03:00 PM, Sat 11:00 AM-12:00 PM)</option>
-            <option value="E">E (Mon 02:00-03:00 PM, Tue 11:00 AM-12:00 PM, Thu 11:00 AM-12:00 PM)</option>
-            <option value="F">F (flexible — Thu 12:00-01:00 PM, Sat 12:00-01:00 PM, Sat 02:00-03:00 PM)</option>
-            <option value="S">S (flexible — Sat 03:00-04:00 PM, typically Sports/Yoga)</option>
-          </select>
-        </div>
-      </div>
-      <div class="form-row hidden" id="tt-practical-slot-row">
-        <div class="field"><label>Practical Slot <span class="req">*</span> <span style="font-size:10px;color:var(--gray-400)">(M/N/O/P/F/S)</span></label>
-          <select id="tt-practical-slot">
-            <option value="">— Select Practical Slot —</option>
-            <option value="M">M (Mon 03:00-05:00 PM, Fri 11:00 AM-01:00 PM) — 2 hrs each</option>
-            <option value="N">N (Tue 03:00-05:00 PM, Thu 03:00-05:00 PM) — 2 hrs each</option>
-            <option value="O">O (Mon 11:00 AM-01:00 PM, Wed 03:00-05:00 PM) — 2 hrs each</option>
-            <option value="P">P (Wed 11:00 AM-01:00 PM, Fri 03:00-05:00 PM) — 2 hrs each</option>
-            <option value="F">F (flexible — Thu 12:00-01:00 PM, Sat 12:00-01:00 PM, Sat 02:00-03:00 PM)</option>
-            <option value="S">S (flexible — Sat 03:00-04:00 PM)</option>
-          </select>
-        </div>
-      </div>
-      <div class="form-actions" style="margin-top:16px;display:flex;gap:10px">
-        <button class="btn btn-primary" onclick="saveTimetableSlot()">Add Slot</button>
-        <button class="btn btn-secondary" onclick="document.getElementById('admin-tt-form-container').innerHTML=''">Cancel</button>
-      </div>
-    </div>
-  `;
-  onTtCourseChange();
-}
-
-function onTtCourseChange() {
-  const sel = document.getElementById('tt-course');
-  if (!sel) return;
-  const opt = sel.selectedOptions[0];
-  if (!opt) return;
-  const ct = (opt.dataset.courseType || 'Theory').toLowerCase();
-  const isTheory = ct.indexOf('theory') >= 0;
-  const isPractical = ct.indexOf('practical') >= 0;
-  const lectureRow = document.getElementById('tt-lecture-slot-row');
-  const practicalRow = document.getElementById('tt-practical-slot-row');
-  const typeDisplay = document.getElementById('tt-course-type-display');
-  if (typeDisplay) {
-    typeDisplay.innerHTML = '<label>Course Type</label><div style="padding:8px 12px;background:var(--gray-50);border-radius:6px;font-weight:600;color:var(--navy)">' + escapeHtml(opt.dataset.courseType || 'Theory') + '</div>';
-  }
-  if (isTheory && isPractical) {
-    if (lectureRow) lectureRow.classList.remove('hidden');
-    if (practicalRow) practicalRow.classList.remove('hidden');
-  } else if (isPractical) {
-    if (lectureRow) lectureRow.classList.add('hidden');
-    if (practicalRow) practicalRow.classList.remove('hidden');
-  } else {
-    if (lectureRow) lectureRow.classList.remove('hidden');
-    if (practicalRow) practicalRow.classList.add('hidden');
-  }
-}
-
-async function saveTimetableSlot() {
-  const courseSel = document.getElementById('tt-course');
-  const opt = courseSel.selectedOptions[0];
-  const ct = (opt?.dataset.courseType || 'Theory').toLowerCase();
-  const isTheory = ct.indexOf('theory') >= 0;
-  const isPractical = ct.indexOf('practical') >= 0;
-  const lectureSlot = document.getElementById('tt-lecture-slot')?.value || '';
-  const practicalSlot = document.getElementById('tt-practical-slot')?.value || '';
-
-  // Validate
-  if (isTheory && isPractical) {
-    if (!lectureSlot || !practicalSlot) {
-      showToast('Theory + Practical course needs BOTH a lecture slot AND a practical slot');
-      return;
-    }
-  } else if (isPractical) {
-    if (!practicalSlot) { showToast('Select a practical slot'); return; }
-  } else {
-    if (!lectureSlot) { showToast('Select a lecture slot'); return; }
-  }
-
-  const payload = {
-    semester: document.getElementById('tt-semester').value,
-    branch: document.getElementById('tt-branch').value,
-    courseCode: document.getElementById('tt-course').value,
-    facultyId: document.getElementById('tt-faculty').value,
-    roomNo: document.getElementById('tt-room').value,
-    adminId: (currentUser && currentUser.adminId) || 'admin'
-  };
-  if (lectureSlot)   payload.lectureSlot = lectureSlot;
-  if (practicalSlot) payload.practicalSlot = practicalSlot;
-
-  const r = await apiCall('addTimetableSlot', payload);
-  if (!r.success) { showToast('Add failed: ' + (r.error||'unknown')); return; }
-  showToast('Slot added (' + (r.addedRows || 1) + ' timetable rows)');
-  document.getElementById('admin-tt-form-container').innerHTML = '';
-  await loadAdminTimetable();
-}
-
-async function deleteTimetableSlotUI(sem, branch, day, time, courseCode) {
-  if (!confirm('Delete slot ' + day + ' ' + time + '?')) return;
-  const r = await apiCall('deleteTimetableSlot', {
-    semester: sem, branch: branch, day: day, timeSlot: time, courseCode: courseCode
-  });
-  if (!r.success) { showToast('Failed: ' + (r.error||'unknown')); return; }
-  showToast('Slot deleted');
-  await loadAdminTimetable();
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -9271,6 +9478,28 @@ async function populateFacultyCourseDropdowns() {
     const el = document.getElementById(id);
     if (el) el.innerHTML = opts;
   });
+
+  // v16.17: populate the Session filter dropdown for marks entry. A course runs in a
+  // fixed semester but is re-offered each academic year (session), so session is the
+  // filter dimension for "fill marks anytime". Default selection = current session.
+  try {
+    const sr = await apiCall('getAvailableSessions', {});
+    const sel = document.getElementById('fac-marks-session-filter');
+    if (sel) {
+      if (sr.success && sr.sessions && sr.sessions.length) {
+        const cur = sr.current || '';
+        sel.innerHTML = '<option value="">— Current (' + escapeHtml(cur || '?') + ') —</option>' +
+          sr.sessions.map(function(s) {
+            return '<option value="' + escapeAttr(s) + '"' + (s === cur ? ' selected' : '') + '>' + escapeHtml(s) + '</option>';
+          }).join('');
+        // If the current session is in the list, select it; else leave "Current" (empty value
+        // → backend falls back to getCurrentSession()).
+        if (cur) sel.value = cur;
+      } else {
+        sel.innerHTML = '<option value="">— Current —</option>';
+      }
+    }
+  } catch (e) { /* session list load failure is non-fatal — filter just defaults to current */ }
 }
 
 // v12.50: Populate the Course Outcomes tab dropdown (deduped by courseCode).
@@ -9853,7 +10082,7 @@ async function linkAttendanceToMarks() {
   const branch = courseSel?.selectedOptions[0]?.dataset.branch || '';
   const sessionType = document.getElementById('fac-att-session-type')?.value || 'theory';
   if (!courseCode) { showToast('Select a course first'); return; }
-  if (!confirm('This will AUTO-CALCULATE attendance marks (max 5) from attendance percentage and write them to the Marks sheet:\n\n≥95% → 5\n≥85% → 4\n≥75% → 3\n≥65% → 2\n≥60% → 1\nelse → 0\n\nStudents whose attendance marks were MANUALLY EDITED in the Marks Entry tab will be SKIPPED (delinked) — their manually entered marks remain final.\n\nContinue?')) return;
+  if (!confirm('This will AUTO-CALCULATE attendance marks (max 5) from attendance percentage and write them to the Marks sheet:\n\n≥95% → 5\n≥85% → 4\n≥75% → 3\n≥65% → 2\n≥60% → 1\nelse → 0\n\nThis ALWAYS recalculates and fills (overwrites any existing marks, including manual edits). After filling, marks remain editable in the Marks Entry tab — re-link anytime to recalculate.\n\nContinue?')) return;
 
   showToast('Linking attendance to marks…');
   const r = await apiCall('linkAttendanceToMarks', {
@@ -9861,19 +10090,10 @@ async function linkAttendanceToMarks() {
     enteredBy: currentUser.facultyId
   });
   if (!r.success) { showToast('Link failed: ' + (r.error || 'unknown')); return; }
-  var msg = r.message || 'Attendance linked to marks';
-  if (r.studentsSkipped && r.studentsSkipped > 0) {
-    msg += '\n\nNote: ' + r.studentsSkipped + ' student(s) were SKIPPED because their attendance marks were manually edited in the Marks Entry tab. To re-link them, delete their attendance marks in the Marks Entry tab first, then click Link to Marks again.';
-  }
-  showToast(msg);
+  showToast(r.message || 'Attendance linked to marks');
   var linkStatus = document.getElementById('faculty-attendance-link-status');
   if (linkStatus) {
-    var html = '<div class="alert alert-success" style="font-size:12px">✓ ' + escapeHtml(r.message || 'Linked');
-    if (r.studentsSkipped && r.studentsSkipped > 0) {
-      html += '<br><em style="color:var(--warning)">' + r.studentsSkipped + ' student(s) skipped (manually edited — delinked from auto-attendance)</em>';
-    }
-    html += '</div>';
-    linkStatus.innerHTML = html;
+    linkStatus.innerHTML = '<div class="alert alert-success" style="font-size:12px">✓ ' + escapeHtml(r.message || 'Linked') + '</div>';
   }
   // Reload to reflect the linked state
   await loadFacultyAttendanceSummary();
@@ -9957,47 +10177,6 @@ function onMarksPartChange() {
   if (actions) actions.classList.add('hidden');
 }
 
-function onMarksComponentChange() { /* no-op — v12.80 removed component dropdown */ }
-function onMarksComponentNumberChange() { /* no-op */ }
-function resetMaxMarks() { /* no-op */ }
-
-// v12.80: Load CO multi-select picker — re-added
-async function loadMarksCoPicker() {
-  const courseSel = document.getElementById('fac-marks-course');
-  const courseCode = courseSel?.value || '';
-  const wrap = document.getElementById('fac-marks-co-checkboxes');
-  if (!wrap) return;
-  if (!courseCode) {
-    wrap.innerHTML = '<div style="color:var(--gray-400);font-size:12px">Select a course to load COs.</div>';
-    return;
-  }
-  wrap.innerHTML = '<div style="color:var(--gray-400);font-size:12px">Loading COs…</div>';
-  const r = await apiCall('getCourseOutcomes', { courseCode });
-  if (!r.success || !r.courseOutcomes) {
-    wrap.innerHTML = '<div style="color:var(--gray-500);font-size:12px;font-style:italic">COs not yet defined. You can still enter marks.</div>';
-    return;
-  }
-  const cosArray = r.courseOutcomes.cosArray || [];
-  if (cosArray.length === 0) {
-    wrap.innerHTML = '<div style="color:var(--gray-500);font-size:12px;font-style:italic">No COs defined.</div>';
-    return;
-  }
-  let html = '';
-  cosArray.forEach(c => {
-    const coKey = 'CO' + c.num;
-    const stmt = (c.statement || '').length > 50 ? (c.statement || '').substring(0, 50) + '…' : (c.statement || '');
-    html += '<label style="display:block;font-size:11px;padding:2px 0">' +
-      '<input type="checkbox" class="fac-marks-co-cb" value="'+escapeAttr(coKey)+'" style="margin-right:4px">' +
-      '<strong>'+escapeHtml(coKey)+'</strong> — '+escapeHtml(stmt) + '</label>';
-  });
-  wrap.innerHTML = html;
-}
-
-function getSelectedCos() {
-  const cbs = document.querySelectorAll('#fac-marks-co-checkboxes .fac-marks-co-cb:checked');
-  return Array.from(cbs).map(cb => cb.value).join(',');
-}
-
 // v12.80: loadFacultyMarksEntry — renders ALL components as columns with
 // editable Max Marks in the header, Total Internal column, "-" for empty.
 async function loadFacultyMarksEntry() {
@@ -10009,6 +10188,9 @@ async function loadFacultyMarksEntry() {
   const branch = courseSel?.selectedOptions[0]?.dataset.branch || '';
   const section = document.getElementById('fac-marks-section')?.value || '';
   const part = document.getElementById('fac-marks-part')?.value || '';
+  // v16.17: session filter (replaces v16.16 semester filter). Empty → backend uses
+  // getCurrentSession() (the active academic year).
+  const sessionFilter = document.getElementById('fac-marks-session-filter')?.value || '';
 
   if (!courseCode) { showToast('Select a course'); return; }
   if (!section || !part) { showToast('Select Section and Part'); return; }
@@ -10018,7 +10200,10 @@ async function loadFacultyMarksEntry() {
 
   wrap.innerHTML = '<div style="color:var(--gray-400);padding:18px;text-align:center">Loading students…</div>';
 
-  const r = await apiCall('getCourseStudents', { courseCode, semester, branch });
+  // v16.17: pass the selected session so getCourseStudents filters by academic year.
+  // A course runs in a fixed semester but is re-offered each session; the faculty
+  // picks which session's students to enter marks for.
+  const r = await apiCall('getCourseStudents', { courseCode, semester, branch, session: sessionFilter });
   if (!r.success) { wrap.innerHTML = '<div class="alert alert-danger">Failed: ' + (r.error||'unknown') + '</div>'; return; }
   const students = r.students || [];
   if (students.length === 0) {
@@ -10031,6 +10216,8 @@ async function loadFacultyMarksEntry() {
   const existingMarksPromises = components.map(function(comp) {
     return apiCall('getExistingMarks', {
       courseCode, semester, branch,
+      session: sessionFilter,  // v16.17: load existing marks for the selected session
+      part: section,  // v16.15: send the correct part (section var holds Theory/Practical/Term Work)
       componentType: comp.name, componentName: comp.name, maxMarks: comp.max
     }).then(function(em) {
       return { comp: comp, marksByRoll: (em.success && em.marksByRoll) ? em.marksByRoll : {} };
@@ -10048,6 +10235,8 @@ async function loadFacultyMarksEntry() {
     var internalPromises = internalComps.map(function(ic) {
       return apiCall('getExistingMarks', {
         courseCode, semester, branch,
+        session: sessionFilter,  // v16.17: load internal marks for the selected session (total internal calc)
+        part: section,  // v16.15: send the correct part (section var holds Theory/Practical/Term Work)
         componentType: ic.name, componentName: ic.name, maxMarks: ic.max
       }).then(function(em) {
         return { comp: ic, marksByRoll: (em.success && em.marksByRoll) ? em.marksByRoll : {} };
@@ -10131,6 +10320,7 @@ async function loadFacultyMarksEntry() {
   // Store context
   window._marksContext = {
     courseCode, semester, branch,
+    session: sessionFilter,  // v16.17: the selected academic-year session (empty = current)
     section, part,
     components: components,
     coNumbers: ''
@@ -10239,17 +10429,29 @@ async function saveMarks() {
   const inputs = document.querySelectorAll('#faculty-marks-sheet .fac-marks-input');
   if (inputs.length === 0) { showToast('No marks to save'); return; }
 
-  // v12.80: Validate ALL inputs — marks must not exceed max
+  // v15.4: Read edited Max Marks from header inputs FIRST, so validation
+  // checks against the max the faculty actually set (not the stale input.max).
+  var editedMaxByComp = {};
+  ctx.components.forEach(function(comp, ci) {
+    var maxInput = document.getElementById('fac-max-' + ci);
+    editedMaxByComp[comp.name] = maxInput ? (parseInt(maxInput.value, 10) || comp.max) : comp.max;
+  });
+
+  // v12.80 + v15.4: Validate ALL inputs — marks must not exceed the EDITED max.
+  // If faculty enters marks > the max they set (by mistake), show error so
+  // they correct the entered marks or the max marks. max=0 is allowed here
+  // (the component is excluded from the foil, not blocked at entry).
   var validationErrors = [];
   inputs.forEach(function(inp) {
     if (inp.value === '') return; // skip empty
     var val = parseFloat(inp.value);
-    var max = parseFloat(inp.max) || parseFloat(inp.dataset.defaultMax) || 0;
-    if (val > max) {
-      validationErrors.push(inp.dataset.roll + ' ' + inp.dataset.comp + ': ' + val + ' > ' + max);
+    var compName = inp.dataset.comp;
+    var max = editedMaxByComp[compName] || parseFloat(inp.max) || 0;
+    if (max > 0 && val > max) {
+      validationErrors.push(inp.dataset.roll + ' ' + compName + ': ' + val + ' exceeds max ' + max);
     }
     if (val < 0) {
-      validationErrors.push(inp.dataset.roll + ' ' + inp.dataset.comp + ': negative');
+      validationErrors.push(inp.dataset.roll + ' ' + compName + ': negative');
     }
   });
   if (validationErrors.length > 0) {
@@ -10257,63 +10459,60 @@ async function saveMarks() {
     return;
   }
 
-  // Get edited Max Marks from header inputs
-  var editedMaxByComp = {};
-  ctx.components.forEach(function(comp, ci) {
-    var maxInput = document.getElementById('fac-max-' + ci);
-    editedMaxByComp[comp.name] = maxInput ? (parseInt(maxInput.value, 10) || comp.max) : comp.max;
-  });
-
-  // Group marks by component
-  var marksByComp = {};
-  ctx.components.forEach(function(comp) { marksByComp[comp.name] = []; });
+  // v16.18: Build marksByStudent {ROLL: {compName: value}} for a SINGLE batch call.
+  // Previously this looped per-component calling enterMarks N times (N separate HTTP
+  // requests, each doing read-modify-write on the SAME cell). Google Sheets has
+  // eventual consistency between executions — call 2 could read a STALE matrix that
+  // didn't include call 1's write, then overwrite the cell, silently dropping the
+  // previous component's marks (e.g. Term Work Assignment (TW) + Micro Project lost,
+  // only Seminar survived). Now: ONE saveMarksBatch call does one read + one write
+  // per student with ALL components merged in memory first — no stale-read window.
+  var marksByStudent = {};
   inputs.forEach(function(inp) {
+    if (inp.value === '' || inp.value === undefined || inp.value === null) return;
+    var roll = String(inp.dataset.roll || '').trim().toUpperCase();
     var compName = inp.dataset.comp;
-    if (!marksByComp[compName]) return;
-    var val = inp.value;
-    if (val === '' || val === undefined) return; // skip empty
-    marksByComp[compName].push({
-      studentRoll: inp.dataset.roll,
-      studentName: inp.dataset.name,
-      obtainedMarks: val,
-      remarks: ''
-    });
+    if (!roll || !compName) return;
+    if (!marksByStudent[roll]) marksByStudent[roll] = {};
+    marksByStudent[roll][compName] = inp.value;
   });
 
-  // Save each component
+  // Build components array with the edited max marks
+  var componentsToSend = ctx.components.map(function(comp) {
+    return { name: comp.name, max: editedMaxByComp[comp.name] || comp.max };
+  });
+
+  // Single batch save — one read + one write per student (no cross-call stale reads)
+  var r = await apiCall('saveMarksBatch', {
+    courseCode: ctx.courseCode,
+    semester: ctx.semester,
+    branch: ctx.branch,
+    session: ctx.session || '',  // v16.17: save to the selected session (empty → backend uses current)
+    // v16.15: SWAPPED part/section. The dropdowns are mislabeled:
+    // fac-marks-section holds Theory/Practical/Term Work (the actual PART),
+    // fac-marks-part holds Internal/External (the actual SECTION).
+    part: ctx.section,     // Theory/Practical/Term Work → backend normalizes to theory/practical/termWork
+    section: ctx.part,     // Internal/External → backend normalizes to internal/external
+    components: componentsToSend,
+    marksByStudent: marksByStudent,
+    coNumbers: ctx.coNumbers || '',
+    enteredBy: currentUser.facultyId
+  });
+
   var totalSaved = 0;
   var totalErrors = [];
-  for (var i = 0; i < ctx.components.length; i++) {
-    var comp = ctx.components[i];
-    var marksData = marksByComp[comp.name];
-    if (marksData.length === 0) continue;
-    var editedMax = editedMaxByComp[comp.name];
-
-    var r = await apiCall('enterMarks', {
-      courseCode: ctx.courseCode,
-      semester: ctx.semester,
-      branch: ctx.branch,
-      section: ctx.section,
-      part: ctx.part,
-      componentType: comp.name,
-      componentNumber: '',
-      componentName: comp.name,
-      maxMarks: editedMax,
-      coNumbers: ctx.coNumbers || '',
-      marksData: marksData,
-      enteredBy: currentUser.facultyId
-    });
-    if (r.success) {
-      totalSaved += (r.total || marksData.length);
-    } else {
-      totalErrors.push(comp.name + ': ' + (r.error || 'unknown'));
-    }
+  if (r) {
+    totalSaved = r.total || 0;
+    if (r.errors && r.errors.length > 0) totalErrors = r.errors;
+    if (!r.success && r.error && totalErrors.length === 0) totalErrors.push(r.error);
+  } else {
+    totalErrors.push('No response from server');
   }
 
   if (totalErrors.length > 0) {
-    showToast('Saved ' + totalSaved + ' marks, errors: ' + totalErrors.join('; '));
+    showToast('Saved ' + totalSaved + ' students, errors: ' + totalErrors.slice(0, 5).join('; ') + (totalErrors.length > 5 ? ' …(' + totalErrors.length + ' total)' : ''));
   } else {
-    showToast('All marks saved — ' + totalSaved + ' entries across ' + ctx.components.length + ' components');
+    showToast('All marks saved — ' + totalSaved + ' students across ' + ctx.components.length + ' components');
   }
 }
 
@@ -10726,7 +10925,8 @@ async function loadStudentMarks() {
           return '<li><strong>' + escapeHtml(lc.courseCode) + '</strong> — ' + escapeHtml(lc.courseName || '') + '</li>';
         }).join('') +
       '</ul>' +
-      'Go to the <strong>Feedback</strong> and <strong>CO Feedback</strong> tabs to submit your feedback, then return here to view marks.' +
+      'Go to the <strong>Feedback</strong> tab and submit BOTH the Course Outcome (CO) Feedback ' +
+      'and the Teaching &amp; Learning Feedback sections for these courses, then return here to view marks.' +
     '</div>';
   }
 
@@ -10763,8 +10963,13 @@ async function loadStudentMarks() {
   // Group marks: section → courseCode → {baseComponentName → {sum, max, count}}
   // Multiple experiment entries (PRA-1, PRA-2) accumulate into the same base key.
   var grouped = { 'Theory': {}, 'Practical': {}, 'Term Work': {} };
+  // v16.16: the backend returns 'part' (theory/practical/termWork), NOT 'section'.
+  // Previously this read m.section (always undefined) → all marks defaulted to
+  // 'Theory' → practical/termwork marks were invisible (their components don't
+  // match Theory columns). Map the part to the grouped section label.
+  var partToSection = { 'theory': 'Theory', 'practical': 'Practical', 'termwork': 'Term Work', 'termWork': 'Term Work' };
   list.forEach(function(m) {
-    var sec = m.section || 'Theory';
+    var sec = partToSection[String(m.part || '').trim().toLowerCase()] || 'Theory';
     if (!grouped[sec]) sec = 'Theory';
     var cc = String(m.courseCode || '').trim().toUpperCase();
     if (!grouped[sec][cc]) {
@@ -10887,7 +11092,12 @@ async function loadStudentMarks() {
       marksHtml = '<div class="alert alert-info" style="margin-top:14px">No visible marks yet.</div>';
     }
   } else {
-    marksHtml = '<div class="alert alert-info" style="margin-top:14px">All your marks are currently locked. Please submit the required feedback first.</div>';
+    // v16.30: distinguish "all locked (feedback pending)" from "no marks recorded yet".
+    if (lockedCourses.length > 0) {
+      marksHtml = '<div class="alert alert-info" style="margin-top:14px">All your marks are currently locked. Please submit the required feedback first (see the locked-courses list above).</div>';
+    } else {
+      marksHtml = '<div class="alert alert-info" style="margin-top:14px">No marks recorded yet.</div>';
+    }
   }
 
   wrap.innerHTML = lockHtml + marksHtml;
@@ -11419,104 +11629,6 @@ async function loadHodCourseAssignments() {
     '</tbody></table>';
 }
 
-async function showAssignCourseForm() {
-  const wrap = document.getElementById('hod-ca-form-container');
-  if (!wrap) return;
-  const semester = document.getElementById('hod-ca-semester')?.value || '';
-  if (!semester) { showToast('Select a semester first'); return; }
-  // Fetch faculty + courses for this dept + semester
-  const facRes = await apiCall('getDepartmentFaculty', { department: currentUser.department });
-  const facultyOpts = (facRes.success ? facRes.faculty : []).map(f => '<option value="' + escapeAttr(f.facultyId) + '">' + escapeHtml(f.facultyId) + ' — ' + escapeHtml(f.name) + '</option>').join('');
-  const cRes = await apiCall('getAllCourses', {});
-  const courseOpts = (cRes.success ? cRes.courses : []).filter(c => String(c.semester) === semester && String(c.department).toUpperCase() === String(currentUser.department).toUpperCase()).map(c => '<option value="' + escapeAttr(c.courseCode) + '" data-course-type="' + escapeAttr(c.courseType||'Theory') + '">' + escapeHtml(c.courseCode) + ' — ' + escapeHtml(c.courseName||'') + '</option>').join('');
-
-  wrap.innerHTML = `
-    <div class="faculty-form-card">
-      <div class="form-title">Assign Course to Faculty (Sem ${semester})</div>
-      <div class="form-row">
-        <div class="field"><label>Course <span class="req">*</span></label>
-          <select id="hod-ca-course" onchange="onHodCourseTypeChange()">${courseOpts}</select>
-        </div>
-        <div class="field"><label>Faculty <span class="req">*</span></label>
-          <select id="hod-ca-faculty">${facultyOpts}</select>
-        </div>
-      </div>
-      <div class="form-row">
-        <div class="field"><label>Room No</label>
-          <input type="text" id="hod-ca-room" placeholder="e.g. L-101">
-        </div>
-        <div class="field" id="hod-ca-type-display"></div>
-      </div>
-      <div class="form-row" id="hod-ca-lecture-row">
-        <div class="field"><label>Lecture Slot <span class="req">*</span> <span style="font-size:10px;color:var(--gray-400)">(A/B/C/D/E/F/S)</span></label>
-          <select id="hod-ca-lecture-slot">
-            <option value="">— Select —</option>
-            <option value="A">A</option><option value="B">B</option><option value="C">C</option>
-            <option value="D">D</option><option value="E">E</option>
-            <option value="F">F (flexible)</option><option value="S">S (flexible)</option>
-          </select>
-        </div>
-      </div>
-      <div class="form-row hidden" id="hod-ca-practical-row">
-        <div class="field"><label>Practical Slot <span style="font-size:10px;color:var(--gray-400)">(M/N/O/P/F/S)</span></label>
-          <select id="hod-ca-practical-slot">
-            <option value="">— Select —</option>
-            <option value="M">M</option><option value="N">N</option><option value="O">O</option>
-            <option value="P">P</option><option value="F">F (flexible)</option><option value="S">S (flexible)</option>
-          </select>
-        </div>
-      </div>
-      <div class="form-actions" style="margin-top:16px;display:flex;gap:10px">
-        <button class="btn btn-primary" onclick="saveHodCourseAssignment()">Assign Course</button>
-        <button class="btn btn-secondary" onclick="document.getElementById('hod-ca-form-container').innerHTML=''">Cancel</button>
-      </div>
-    </div>
-  `;
-  onHodCourseTypeChange();
-}
-
-function onHodCourseTypeChange() {
-  const sel = document.getElementById('hod-ca-course');
-  if (!sel) return;
-  const opt = sel.selectedOptions[0];
-  if (!opt) return;
-  const ct = (opt.dataset.courseType || 'Theory').toLowerCase();
-  const isTheory = ct.indexOf('theory') >= 0;
-  const isPractical = ct.indexOf('practical') >= 0;
-  const lectureRow = document.getElementById('hod-ca-lecture-row');
-  const practicalRow = document.getElementById('hod-ca-practical-row');
-  const typeDisplay = document.getElementById('hod-ca-type-display');
-  if (typeDisplay) typeDisplay.innerHTML = '<label>Course Type</label><div style="padding:8px 12px;background:var(--gray-50);border-radius:6px;font-weight:600;color:var(--navy)">' + escapeHtml(opt.dataset.courseType||'Theory') + '</div>';
-  if (isTheory && isPractical) {
-    if (lectureRow) lectureRow.classList.remove('hidden');
-    if (practicalRow) practicalRow.classList.remove('hidden');
-  } else if (isPractical) {
-    if (lectureRow) lectureRow.classList.add('hidden');
-    if (practicalRow) practicalRow.classList.remove('hidden');
-  } else {
-    if (lectureRow) lectureRow.classList.remove('hidden');
-    if (practicalRow) practicalRow.classList.add('hidden');
-  }
-}
-
-async function saveHodCourseAssignment() {
-  const semester = document.getElementById('hod-ca-semester')?.value || '';
-  const courseCode = document.getElementById('hod-ca-course')?.value || '';
-  const facultyId = document.getElementById('hod-ca-faculty')?.value || '';
-  const lectureSlot = document.getElementById('hod-ca-lecture-slot')?.value || '';
-  const practicalSlot = document.getElementById('hod-ca-practical-slot')?.value || '';
-  const roomNo = document.getElementById('hod-ca-room')?.value || '';
-  if (!courseCode || !facultyId) { showToast('Course and Faculty required'); return; }
-  const r = await apiCall('assignCourseToFaculty', {
-    hodId: currentUser.hodId, department: currentUser.department, semester,
-    courseCode, facultyId, lectureSlot, practicalSlot, roomNo
-  });
-  if (!r.success) { showToast('Assign failed: ' + (r.error||r.errors?.join('; ')||'unknown')); return; }
-  showToast('Course assigned (' + (r.addedRows||1) + ' rows)');
-  document.getElementById('hod-ca-form-container').innerHTML = '';
-  await loadHodCourseAssignments();
-}
-
 async function removeHodAssignment(semester, branch, day, timeSlot, courseCode) {
   if (!confirm('Remove this assignment?')) return;
   const r = await apiCall('removeHodCourseAssignment', {
@@ -11604,6 +11716,317 @@ async function saveHodEditProfile() {
   showToast('HOD profile updated successfully');
   document.getElementById('hod-edit-profile-container').innerHTML = '';
   loadHodProfile();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// v15.0: ADMIN PROFILE — loadAdminProfile, edit profile, change password
+// (previously referenced by onclick/tab-loader but function bodies were missing)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function loadAdminProfile() {
+  const grid = document.getElementById('admin-info-grid');
+  if (!grid) return;
+  grid.innerHTML = `
+    <div class="info-row"><div class="info-label">Admin ID</div><div class="info-value">${escapeHtml(currentUser.adminId||'')}</div></div>
+    <div class="info-row"><div class="info-label">Role</div><div class="info-value">Administrator</div></div>
+    <div class="info-row"><div class="info-label">Name</div><div class="info-value">${escapeHtml(currentUser.name||'—')}</div></div>
+    <div class="info-row"><div class="info-label">Email</div><div class="info-value">${escapeHtml(currentUser.email||'—')}</div></div>
+    <div class="info-row"><div class="info-label">Mobile</div><div class="info-value">${escapeHtml(currentUser.mobile||'—')}</div></div>
+  `;
+}
+
+function showAdminEditProfileForm() {
+  const wrap = document.getElementById('admin-edit-profile-container');
+  if (!wrap) return;
+  wrap.innerHTML = `
+    <div class="faculty-form-card">
+      <div class="form-title">Edit My Profile</div>
+      <div class="alert alert-info">Update your admin contact details. Admin ID cannot be changed.</div>
+      <div class="form-row">
+        <div class="field"><label>Name</label>
+          <input type="text" id="adm-edit-name" value="${escapeAttr(currentUser.name||'')}">
+        </div>
+        <div class="field"><label>Email <span class="req">*</span></label>
+          <input type="email" id="adm-edit-email" value="${escapeAttr(currentUser.email||'')}" placeholder="name@gpm.ac.in">
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Mobile <span class="req">*</span></label>
+          <input type="tel" id="adm-edit-mobile" value="${escapeAttr(currentUser.mobile||'')}" maxlength="10" placeholder="10-digit mobile">
+        </div>
+      </div>
+      <div class="field"><label>Current Password (required to confirm) <span class="req">*</span></label>
+        <input type="password" id="adm-edit-password" placeholder="Enter your current password">
+      </div>
+      <div class="form-actions" style="margin-top:16px;display:flex;gap:10px">
+        <button class="btn btn-primary" onclick="saveAdminEditProfile()">Save Changes</button>
+        <button class="btn btn-secondary" onclick="document.getElementById('admin-edit-profile-container').innerHTML=''">Cancel</button>
+      </div>
+    </div>
+  `;
+}
+
+async function saveAdminEditProfile() {
+  const password = document.getElementById('adm-edit-password').value;
+  if (!password) { showToast('Current password required to confirm changes'); return; }
+  if (password !== currentUser.password) {
+    showToast('Current password incorrect');
+    return;
+  }
+  const updates = {
+    name:   document.getElementById('adm-edit-name').value.trim(),
+    email:  document.getElementById('adm-edit-email').value.trim(),
+    mobile: document.getElementById('adm-edit-mobile').value.trim()
+  };
+  if (!updates.email || !updates.mobile) {
+    showToast('Email and Mobile are required');
+    return;
+  }
+  const r = await apiCall('updateAdminProfile', {
+    adminId: currentUser.adminId,
+    updates: updates
+  });
+  if (!r.success) { showToast('Update failed: ' + (r.error || 'unknown')); return; }
+  Object.assign(currentUser, updates);
+  showToast('Admin profile updated successfully');
+  document.getElementById('admin-edit-profile-container').innerHTML = '';
+  loadAdminProfile();
+}
+
+function showAdminChangePasswordForm() {
+  const wrap = document.getElementById('admin-change-pass-container');
+  if (!wrap) return;
+  wrap.innerHTML = `
+    <div class="faculty-form-card" style="max-width:450px">
+      <div class="form-title">Change My Password</div>
+      <div class="alert alert-info">Enter your current password and a new password.<br>Format: 8-12 characters with at least one alphabet, one digit, and one special character (!@#$%^&*)</div>
+      <div class="field">
+        <label>Current Password <span class="req">*</span></label>
+        <input type="password" id="adm-cp-current" placeholder="Enter current password">
+      </div>
+      <div class="field">
+        <label>New Password <span class="req">*</span></label>
+        <input type="password" id="adm-cp-new" placeholder="Min 6 characters">
+      </div>
+      <div class="field">
+        <label>Confirm New Password <span class="req">*</span></label>
+        <input type="password" id="adm-cp-confirm" placeholder="Re-enter new password">
+      </div>
+      <div class="err-msg hidden" id="err-adm-cp"></div>
+      <div class="form-actions" style="margin-top:16px;display:flex;gap:10px">
+        <button class="btn btn-primary" onclick="saveAdminPassword()">Change Password</button>
+        <button class="btn btn-secondary" onclick="document.getElementById('admin-change-pass-container').innerHTML=''">Cancel</button>
+      </div>
+    </div>
+  `;
+}
+
+async function saveAdminPassword() {
+  const currentPass = document.getElementById('adm-cp-current').value;
+  const newPass = document.getElementById('adm-cp-new').value;
+  const confirmPass = document.getElementById('adm-cp-confirm').value;
+  const errEl = document.getElementById('err-adm-cp');
+  if (!currentPass || !newPass || !confirmPass) {
+    if (errEl) { errEl.textContent = 'All fields are required'; errEl.classList.remove('hidden'); }
+    return;
+  }
+  const _fpv = validatePasswordFormat(newPass); if (!_fpv.valid) {
+    if (errEl) { errEl.textContent = _fpv.error || 'New password must be at least 6 characters'; errEl.classList.remove('hidden'); }
+    return;
+  }
+  if (newPass !== confirmPass) {
+    if (errEl) { errEl.textContent = 'New password and confirmation do not match'; errEl.classList.remove('hidden'); }
+    return;
+  }
+  if (errEl) errEl.classList.add('hidden');
+  const r = await apiCall('changeAdminPassword', {
+    adminId: currentUser.adminId,
+    currentPassword: currentPass,
+    newPassword: newPass
+  });
+  if (!r.success) {
+    if (errEl) { errEl.textContent = r.error || 'Password change failed'; errEl.classList.remove('hidden'); }
+    return;
+  }
+  currentUser.password = newPass;
+  showToast('Admin password changed successfully');
+  document.getElementById('admin-change-pass-container').innerHTML = '';
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// v15.0: FACULTY SELF-EDIT PROFILE (showFacultyEditProfileForm)
+// (showEditFacultyForm(facultyId) is for admin editing OTHER faculty;
+//  this is for faculty editing their OWN profile)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function showFacultyEditProfileForm() {
+  const wrap = document.getElementById('faculty-edit-profile-container');
+  if (!wrap) return;
+  wrap.innerHTML = `
+    <div class="faculty-form-card">
+      <div class="form-title">Edit My Profile</div>
+      <div class="alert alert-info">Update your contact details. Name, department, and designation are managed by the Academic In-Charge.</div>
+      <div class="form-row">
+        <div class="field"><label>Email <span class="req">*</span></label>
+          <input type="email" id="fac-edit-email" value="${escapeAttr(currentUser.email||'')}" placeholder="name@gpm.ac.in">
+        </div>
+        <div class="field"><label>Mobile <span class="req">*</span></label>
+          <input type="tel" id="fac-edit-mobile" value="${escapeAttr(currentUser.mobile||'')}" maxlength="10" placeholder="10-digit mobile">
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Specialization</label>
+          <input type="text" id="fac-edit-spec" value="${escapeAttr(currentUser.specialization||'')}">
+        </div>
+        <div class="field"><label>Qualification</label>
+          <input type="text" id="fac-edit-qual" value="${escapeAttr(currentUser.qualification||'')}">
+        </div>
+      </div>
+      <div class="field"><label>Current Password (required to confirm) <span class="req">*</span></label>
+        <input type="password" id="fac-edit-password" placeholder="Enter your current password">
+      </div>
+      <div class="form-actions" style="margin-top:16px;display:flex;gap:10px">
+        <button class="btn btn-primary" onclick="saveFacultyEditProfile()">Save Changes</button>
+        <button class="btn btn-secondary" onclick="document.getElementById('faculty-edit-profile-container').innerHTML=''">Cancel</button>
+      </div>
+    </div>
+  `;
+}
+
+async function saveFacultyEditProfile() {
+  const password = document.getElementById('fac-edit-password').value;
+  if (!password) { showToast('Current password required to confirm changes'); return; }
+  if (password !== currentUser.password) {
+    showToast('Current password incorrect');
+    return;
+  }
+  const updates = {
+    email:          document.getElementById('fac-edit-email').value.trim(),
+    mobile:         document.getElementById('fac-edit-mobile').value.trim(),
+    specialization: document.getElementById('fac-edit-spec').value.trim(),
+    qualification:  document.getElementById('fac-edit-qual').value.trim()
+  };
+  if (!updates.email || !updates.mobile) {
+    showToast('Email and Mobile are required');
+    return;
+  }
+  const r = await apiCall('updateFaculty', {
+    facultyId: currentUser.facultyId,
+    updates: updates
+  });
+  if (!r.success) { showToast('Update failed: ' + (r.error || 'unknown')); return; }
+  Object.assign(currentUser, updates);
+  showToast('Faculty profile updated successfully');
+  document.getElementById('faculty-edit-profile-container').innerHTML = '';
+  loadFacultyProfile();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// v15.0: DOWNLOAD ALL BRANCHES ROUTINE (PDF)
+// Exports every branch+semester timetable into a single multi-page PDF.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+async function downloadAllRoutinesPDF() {
+  const BRANCHES = ['CE','CSE','EE','EC','FTS','ME'];
+  const SEMESTERS = ['1','2','3','4','5','6'];
+  const branchNames = {CE:'Civil Engineering',CSE:'Computer Science and Engineering',EE:'Electrical Engineering',EC:'Electronics Engineering',FTS:'Fire Technology and Safety',ME:'Mechanical Engineering'};
+  const days = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+  showToast('Generating all-branch routine PDF...');
+
+  // Ensure jsPDF + autotable are loaded
+  if (typeof window.jspdf === 'undefined') {
+    await new Promise(function(resolve) {
+      var s1 = document.createElement('script');
+      s1.src = 'https://unpkg.com/jspdf@2.5.1/dist/jspdf.umd.min.js';
+      s1.onload = function() {
+        var s2 = document.createElement('script');
+        s2.src = 'https://unpkg.com/jspdf-autotable@3.5.31/dist/jspdf.plugin.autotable.min.js';
+        s2.onload = function() { resolve(); };
+        s2.onerror = function() { resolve(); };
+        document.head.appendChild(s2);
+      };
+      s1.onerror = function() { resolve(); };
+      document.head.appendChild(s1);
+    });
+  }
+  var jsPDF = window.jspdf && window.jspdf.jsPDF;
+  if (!jsPDF) { showToast('Failed to load jsPDF library'); return; }
+
+  var doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+  var pageW = doc.internal.pageSize.getWidth();
+  var addedAny = false;
+
+  // Fetch all timetables in one call
+  var allData;
+  try {
+    allData = await apiCall('getAllTimetable', {});
+  } catch(e) { showToast('Failed to fetch timetables'); return; }
+  var allSlots = (allData && allData.timetables) ? allData.timetables : (allData && allData.data ? allData.data : []);
+
+  // Group slots by branch+semester
+  var grouped = {};
+  for (var i = 0; i < allSlots.length; i++) {
+    var s = allSlots[i];
+    var br = String(s.branch||s.department||'').trim().toUpperCase();
+    var sem = String(s.semester||'').trim();
+    if (!br || !sem) continue;
+    var key = br + '|' + sem;
+    if (!grouped[key]) grouped[key] = { branch: br, semester: sem, slots: [] };
+    grouped[key].slots.push(s);
+  }
+
+  // Collect unique time slots across all groups
+  for (var gk in grouped) {
+    var g = grouped[gk];
+    if (g.slots.length === 0) continue;
+    if (addedAny) doc.addPage();
+    addedAny = true;
+
+    // Build time-slot list
+    var timeSet = {};
+    for (var si = 0; si < g.slots.length; si++) {
+      var t = String(g.slots[si].timeSlot||g.slots[si].time||'').trim();
+      if (t) timeSet[t] = true;
+    }
+    var timeSlots = Object.keys(timeSet).sort();
+
+    // Build grid: days × timeSlots
+    var grid = {};
+    for (var d = 0; d < days.length; d++) {
+      grid[days[d]] = {};
+      for (var t = 0; t < timeSlots.length; t++) grid[days[d]][timeSlots[t]] = '';
+    }
+    for (var s2 = 0; s2 < g.slots.length; s2++) {
+      var slot = g.slots[s2];
+      var day = String(slot.day||'').trim();
+      var ts = String(slot.timeSlot||slot.time||'').trim();
+      var label = String(slot.courseCode||slot.courseName||'').trim();
+      if (slot.facultyId) label += '\n(' + slot.facultyId + ')';
+      if (day && ts && grid[day]) grid[day][ts] = label;
+    }
+
+    // Title
+    var bName = branchNames[g.branch] || g.branch;
+    var semOrd = ['','1st','2nd','3rd','4th','5th','6th'][parseInt(g.semester)||0] || g.semester;
+    doc.setFontSize(14); doc.setFont('helvetica', 'bold');
+    doc.text(bName + ' — ' + semOrd + ' Semester Routine', pageW/2, 30, { align: 'center' });
+
+    // Build table body
+    var head = [['Day'].concat(timeSlots)];
+    var body = [];
+    for (var d2 = 0; d2 < days.length; d2++) {
+      var row = [days[d2]];
+      for (var t2 = 0; t2 < timeSlots.length; t2++) {
+        row.push(grid[days[d2]][timeSlots[t2]] || '');
+      }
+      body.push(row);
+    }
+    doc.autoTable({ head: head, body: body, startY: 45, styles: { fontSize: 8, cellPadding: 3 }, headStyles: { fillColor: [15, 39, 68] }, columnStyles: { 0: { fontStyle: 'bold', cellWidth: 60 } } });
+  }
+
+  if (!addedAny) { showToast('No timetable data found'); return; }
+  doc.save('All_Branches_Routine.pdf');
+  showToast('All-branch routine PDF downloaded');
 }
 
 // v12.11: HOD Qualifications — operated via the linked facultyRef
@@ -12491,5 +12914,783 @@ async function editApprovedSlots(assignmentId, courseCode, courseType, courseNam
 }
 
 </script>
+
+<!-- ═══════════════════════════════════════════════════════════════════════════
+     UI FEATURE MODULES — separate <style> + <script> block
+     ═══════════════════════════════════════════════════════════════════════════ -->
+
+<!--
+═══════════════════════════════════════════════════════════════════════════════
+Student-Centric Interface Module
+═══════════════════════════════════════════════════════════════════════════════
+Appended to v12.85.html. Provides:
+  • Student: Marks tab (all attempts with "Attempt N" labels + discrepancy footer)
+  • Student: Case message alert banner (Case 1/3 prompts)
+  • Student: Semester update request form (approval-gated)
+  • Faculty: Backlog entries view (BACKLOG_AUTO rows assigned to me)
+  • Faculty: marks entry (with reactive re-eval feedback)
+  • Admin: Alumni tab (search → view → Edit/Save toggle)
+  • Admin: Pending Approvals queue
+  • Admin: Start new semester
+  • Admin: Run backlog auto-reg batch
+═══════════════════════════════════════════════════════════════════════════════
+-->
+
+<!-- ═══ FEATURE MODULE STYLES ═══ -->
+<style>
+  .ap-banner {
+    padding: 12px 16px; border-radius: 8px; margin: 12px 0;
+    font-size: 14px; line-height: 1.5; display: flex; gap: 10px; align-items: flex-start;
+  }
+  .ap-banner-case1 { background: #fef3c7; border: 1px solid #f59e0b; color: #78350f; }
+  .ap-banner-case3 { background: #fee2e2; border: 1px solid #dc2626; color: #7f1d1d; }
+  .ap-banner-case4 { background: #dbeafe; border: 1px solid #2563eb; color: #1e3a8a; }
+  .ap-banner-icon { font-size: 18px; flex-shrink: 0; }
+  .ap-section { margin: 16px 0; }
+  .ap-card {
+    background: #fff; border: 1px solid #e5e7eb; border-radius: 8px;
+    padding: 14px; margin-bottom: 12px;
+  }
+  .ap-attempt-block {
+    border-left: 3px solid #6366f1; padding: 10px 14px; margin: 8px 0;
+    background: #f9fafb; border-radius: 0 6px 6px 0;
+  }
+  .ap-attempt-label {
+    display: inline-block; background: #6366f1; color: #fff;
+    padding: 2px 10px; border-radius: 12px; font-size: 12px; font-weight: 600;
+    margin-right: 8px;
+  }
+  .ap-status-passed { color: #16a34a; font-weight: 600; }
+  .ap-status-failed { color: #dc2626; font-weight: 600; }
+  .ap-status-active { color: #2563eb; font-weight: 600; }
+  .ap-status-pending { color: #d97706; font-weight: 600; }
+  .ap-status-archived { color: #6b7280; font-weight: 600; }
+  .ap-marks-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+  .ap-marks-table th, .ap-marks-table td {
+    border: 1px solid #e5e7eb; padding: 6px 10px; text-align: left;
+  }
+  .ap-marks-table th { background: #f3f4f6; font-weight: 600; }
+  .ap-discrepancy-footer {
+    margin-top: 20px; padding: 12px; background: #fff7ed;
+    border: 1px solid #fb923c; border-radius: 8px;
+    color: #7c2d12; font-size: 13px; text-align: center;
+  }
+  .ap-btn {
+    padding: 8px 16px; border: none; border-radius: 6px; cursor: pointer;
+    font-size: 13px; font-weight: 500; transition: background 0.15s;
+  }
+  .ap-btn-primary { background: #4f46e5; color: #fff; }
+  .ap-btn-primary:hover { background: #4338ca; }
+  .ap-btn-success { background: #16a34a; color: #fff; }
+  .ap-btn-success:hover { background: #15803d; }
+  .ap-btn-danger { background: #dc2626; color: #fff; }
+  .ap-btn-danger:hover { background: #b91c1c; }
+  .ap-btn-warning { background: #d97706; color: #fff; }
+  .ap-btn-warning:hover { background: #b45309; }
+  .ap-btn-secondary { background: #e5e7eb; color: #374151; }
+  .ap-btn-secondary:hover { background: #d1d5db; }
+  .ap-btn-highlighted {
+    box-shadow: 0 0 0 2px #fbbf24; animation: ap-pulse 1.5s infinite;
+  }
+  @keyframes ap-pulse {
+    0%, 100% { box-shadow: 0 0 0 2px #fbbf24; }
+    50% { box-shadow: 0 0 0 4px #fbbf24; }
+  }
+  .ap-input {
+    padding: 6px 10px; border: 1px solid #d1d5db; border-radius: 4px;
+    font-size: 13px; min-width: 120px;
+  }
+  .ap-tab-btn {
+    padding: 8px 14px; border: 1px solid #d1d5db; background: #f9fafb;
+    border-radius: 6px; cursor: pointer; font-size: 13px; margin-right: 4px;
+  }
+  .ap-tab-btn.active { background: #4f46e5; color: #fff; border-color: #4f46e5; }
+  .ap-alumni-row { display: flex; gap: 12px; align-items: center; padding: 8px; border-bottom: 1px solid #f3f4f6; }
+  .ap-locked { opacity: 0.6; pointer-events: none; }
+  .ap-badge {
+    display: inline-block; padding: 2px 8px; border-radius: 10px;
+    font-size: 11px; font-weight: 600;
+  }
+  .ap-badge-backlog { background: #fef3c7; color: #78350f; }
+  .ap-badge-regular { background: #dbeafe; color: #1e3a8a; }
+  .ap-badge-detention { background: #fee2e2; color: #7f1d1d; }
+</style>
+
+<!-- ═══ NAV BUTTONS (injected into dashboards via JS) ═══ -->
+<!-- These are created dynamically by injectNavButtons() -->
+
+<!-- ═══ DASHBOARD CONTAINERS (injected via JS) ═══ -->
+<!-- Created dynamically to avoid conflicts with existing markup -->
+
+<script>
+// ═══════════════════════════════════════════════════════════════════════════
+// UI CONTROLLER — Self-contained module
+// Uses the existing apiCall(action, data) helper from v12.85 (fetch to API_URL).
+// All server functions are routed via the doPost dispatcher in the .gs file,
+// which has routes appended (search "routes" in the .gs).
+// ═══════════════════════════════════════════════════════════════════════════
+var Portal = (function() {
+
+  // ─── Server call wrapper (uses v12.85's apiCall) ──────────────────────────
+  // apiCall is defined in the v12.85 base HTML (line ~4738). It does a fetch
+  // POST to API_URL with { action, ...data } as the body, and returns the
+  // parsed JSON response. We reuse it directly.
+  function server(action, body) {
+    if (typeof apiCall !== "function") {
+      return Promise.reject(new Error("apiCall not available — v12.85 base missing"));
+    }
+    return apiCall(action, body || {});
+  }
+
+  // ─── Utility ──────────────────────────────────────────────────────────────
+  function el(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+      .replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+  }
+  function statusClass(s) {
+    var p = String(s||"").toUpperCase();
+    if (p === "PASSED") return "ap-status-passed";
+    if (p === "FAILED") return "ap-status-failed";
+    if (p === "ACTIVE" || p === "IN_PROGRESS") return "ap-status-active";
+    if (p === "PENDING") return "ap-status-pending";
+    if (p === "ARCHIVED") return "ap-status-archived";
+    return "";
+  }
+  function regBadge(rt) {
+    var p = String(rt||"").toUpperCase();
+    if (p === "BACKLOG_AUTO") return '<span class="ap-badge ap-badge-backlog">Backlog</span>';
+    if (p === "DETENTION_REPEAT") return '<span class="ap-badge ap-badge-detention">Detention Repeat</span>';
+    return '<span class="ap-badge ap-badge-regular">Regular</span>';
+  }
+  function sumMatrix(matrix, section) {
+    var s = matrix && matrix[section] ? matrix[section] : {};
+    var obt = 0, mx = 0;
+    for (var k in s) {
+      var c = s[k];
+      if (!c) continue;
+      var o = parseFloat(c.obtained), m = parseFloat(c.max);
+      if (!isNaN(o)) obt += o;
+      if (!isNaN(m)) mx += m;
+    }
+    return { obtained: obt, max: mx };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // STUDENT: Marks Tab (all attempts + discrepancy footer)
+  // ═════════════════════════════════════════════════════════════════════════
+  function renderStudentMarksV13(containerId, rollNo) {
+    var c = el(containerId);
+    if (!c) return;
+    c.innerHTML = '<div style="padding:20px;text-align:center;color:#6b7280">Loading marks…</div>';
+    server("getStudentMarksTab", { rollNo: rollNo }).then(function(r) {
+      if (!r || !r.success) {
+        c.innerHTML = '<div style="padding:14px;color:#dc2626">Error: ' + esc(r && r.error || "unknown") + '</div>';
+        return;
+      }
+      var html = '<div class="ap-section"><h3 style="margin:0 0 12px">Your Marks — All Registered Courses</h3>';
+      if (r.courses.length === 0) {
+        html += '<div style="padding:14px;color:#6b7280">No marks records found.</div>';
+      } else {
+        r.courses.forEach(function(course) {
+          html += '<div class="ap-card">';
+          html += '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">';
+          html += '<strong>' + esc(course.courseCode) + ' — ' + esc(course.courseName) + '</strong>';
+          html += '<span class="' + statusClass(course.finalStatus) + '">' + esc(course.finalStatus) + '</span>';
+          html += '</div>';
+          course.attempts.forEach(function(att) {
+            html += '<div class="ap-attempt-block">';
+            html += '<div style="margin-bottom:6px">';
+            html += '<span class="ap-attempt-label">Attempt ' + att.attemptNo + '</span>';
+            html += regBadge(att.regType);
+            html += ' <span style="font-size:12px;color:#6b7280">' + esc(att.session) + '</span>';
+            html += ' <span class="' + statusClass(att.status) + '" style="float:right">' + esc(att.status) + '</span>';
+            html += '</div>';
+            // Internal + External breakdown
+            var intS = sumMatrix(att.marksMatrix, "internal");
+            var extS = sumMatrix(att.marksMatrix, "external");
+            html += '<table class="ap-marks-table"><thead><tr><th>Section</th><th>Obtained</th><th>Max</th></tr></thead><tbody>';
+            html += '<tr><td>Internal' + (att.internalLocked ? ' 🔒' : '') + '</td><td>' + intS.obtained + '</td><td>' + intS.max + '</td></tr>';
+            html += '<tr><td>External</td><td>' + extS.obtained + '</td><td>' + extS.max + '</td></tr>';
+            html += '<tr style="font-weight:600;background:#f9fafb"><td>Total</td><td>' + (intS.obtained+extS.obtained) + '</td><td>' + (intS.max+extS.max) + '</td></tr>';
+            html += '</tbody></table>';
+            html += '</div>';
+          });
+          html += '</div>';
+        });
+      }
+      html += '<div class="ap-discrepancy-footer">' + esc(r.discrepancyFooter) + '</div>';
+      html += '</div>';
+      c.innerHTML = html;
+    }).catch(function(e) {
+      c.innerHTML = '<div style="padding:14px;color:#dc2626">Failed to load: ' + esc(e.message) + '</div>';
+    });
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // STUDENT: Case message banner
+  // ═════════════════════════════════════════════════════════════════════════
+  function renderStudentCaseBanner(containerId, rollNo) {
+    var c = el(containerId);
+    if (!c) return;
+    server("getStudentCaseMessage", { rollNo: rollNo }).then(function(r) {
+      if (!r || !r.success || !r.message) { c.innerHTML = ""; return; }
+      var cls = "ap-banner-case4";
+      var icon = "ℹ";
+      if (r.case === 1) { cls = "ap-banner-case1"; icon = "⚠"; }
+      else if (r.case === 3) { cls = "ap-banner-case3"; icon = "⛔"; }
+      c.innerHTML = '<div class="ap-banner ' + cls + '"><span class="ap-banner-icon">' + icon + '</span><div>' + esc(r.message) + '</div></div>';
+    }).catch(function() { c.innerHTML = ""; });
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // STUDENT: Semester update request form
+  // ═════════════════════════════════════════════════════════════════════════
+  function renderSemesterUpdateForm(containerId, rollNo, currentSem) {
+    var c = el(containerId);
+    if (!c) return;
+    var html = '<div class="ap-card">';
+    html += '<h4 style="margin:0 0 10px">Update Semester</h4>';
+    html += '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">';
+    html += '<span style="font-size:13px">Current: <strong>' + esc(currentSem) + '</strong></span>';
+    html += '<select id="ap-new-sem" class="ap-input">';
+    for (var s = 1; s <= 6; s++) {
+      if (String(s) !== String(currentSem)) html += '<option value="' + s + '">Semester ' + s + '</option>';
+    }
+    html += '</select>';
+    html += '<button class="ap-btn ap-btn-primary" onclick="Portal.submitSemesterUpdate(\'' + esc(rollNo) + '\')">Submit Request</button>';
+    html += '</div>';
+    html += '<div id="ap-sem-update-status" style="margin-top:8px;font-size:13px"></div>';
+    html += '</div>';
+    c.innerHTML = html;
+  }
+  function submitSemesterUpdate(rollNo) {
+    var newSem = el("ap-new-sem").value;
+    var st = el("ap-sem-update-status");
+    st.innerHTML = '<span style="color:#2563eb">Submitting…</span>';
+    server("submitSemesterUpdateRequest", { rollNo: rollNo, newSemester: newSem }).then(function(r) {
+      if (r && r.success) {
+        st.innerHTML = '<span style="color:#16a34a">✓ ' + esc(r.message) + '</span>';
+      } else {
+        st.innerHTML = '<span style="color:#dc2626">✗ ' + esc(r && r.error || "failed") + '</span>';
+      }
+    }).catch(function(e) {
+      st.innerHTML = '<span style="color:#dc2626">✗ ' + esc(e.message) + '</span>';
+    });
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // FACULTY: Backlog entries view
+  // ═════════════════════════════════════════════════════════════════════════
+  function renderFacultyBacklog(containerId, facultyId) {
+    var c = el(containerId);
+    if (!c) return;
+    c.innerHTML = '<div style="padding:20px;text-align:center;color:#6b7280">Loading backlog entries…</div>';
+    server("getFacultyBacklogEntries", { facultyId: facultyId }).then(function(r) {
+      if (!r || !r.success) {
+        c.innerHTML = '<div style="padding:14px;color:#dc2626">Error: ' + esc(r && r.error) + '</div>';
+        return;
+      }
+      var html = '<div class="ap-section"><h3 style="margin:0 0 12px">Backlog Entries (Assigned to You)</h3>';
+      if (r.entries.length === 0) {
+        html += '<div style="padding:14px;color:#6b7280">No backlog entries assigned to you.</div>';
+      } else {
+        r.entries.forEach(function(e) {
+          var intS = sumMatrix(e.marksMatrixParsed, "internal");
+          var extS = sumMatrix(e.marksMatrixParsed, "external");
+          html += '<div class="ap-card">';
+          html += '<div style="display:flex;justify-content:space-between;align-items:center">';
+          html += '<div><strong>' + esc(e.rollNo) + '</strong> — ' + esc(e.courseCode) + ' <span class="ap-badge ap-badge-backlog">Attempt ' + e.attemptNo + '</span></div>';
+          html += '<span class="' + statusClass(e.status) + '">' + esc(e.status) + '</span>';
+          html += '</div>';
+          html += '<div style="font-size:12px;color:#6b7280;margin-top:4px">Session: ' + esc(e.session) + ' | Internal locked: ' + (e.internalLocked === "true" ? "Yes 🔒" : "No") + '</div>';
+          html += '<div style="margin-top:8px;font-size:13px">Internal: ' + intS.obtained + '/' + intS.max + ' | External: ' + extS.obtained + '/' + extS.max + '</div>';
+          if (e.internalLocked === "true") {
+            html += '<button class="ap-btn ap-btn-primary" style="margin-top:8px" onclick="Portal.openBacklogMarksEntry(\'' + esc(e.rollNo) + '\',\'' + esc(e.courseCode) + '\',\'' + esc(e.session) + '\',' + e.attemptNo + ',\'' + esc(facultyId) + '\')">Enter External Marks</button>';
+          }
+          html += '</div>';
+        });
+      }
+      html += '</div>';
+      c.innerHTML = html;
+    }).catch(function(e) {
+      c.innerHTML = '<div style="padding:14px;color:#dc2626">Failed: ' + esc(e.message) + '</div>';
+    });
+  }
+
+  // Open marks entry for a backlog row (external only, internal locked)
+  function openBacklogMarksEntry(rollNo, courseCode, session, attemptNo, facultyId) {
+    var html = '<div class="ap-card" id="ap-backlog-entry-form">';
+    html += '<h4 style="margin:0 0 10px">Enter External Marks — ' + esc(courseCode) + ' (Attempt ' + attemptNo + ')</h4>';
+    html += '<div style="font-size:12px;color:#6b7280;margin-bottom:10px">Student: ' + esc(rollNo) + ' | Session: ' + esc(session) + '</div>';
+    html += '<div id="ap-backlog-comp-form"></div>';
+    html += '<button class="ap-btn ap-btn-success" onclick="Portal.saveBacklogMarks(\'' + esc(rollNo) + '\',\'' + esc(courseCode) + '\',\'' + esc(session) + '\',' + attemptNo + ',\'' + esc(facultyId) + '\')">Save Marks</button>';
+    html += '<button class="ap-btn ap-btn-secondary" onclick="document.getElementById(\'ap-backlog-entry-form\').remove()">Cancel</button>';
+    html += '<div id="ap-backlog-save-status" style="margin-top:8px;font-size:13px"></div>';
+    html += '</div>';
+    // Append to the backlog container
+    var parent = document.querySelector("[id^='ap-faculty-backlog-']");
+    if (parent) parent.insertAdjacentHTML("beforeend", html);
+  }
+
+  function saveBacklogMarks(rollNo, courseCode, session, attemptNo, facultyId) {
+    // Collect external component values from inputs
+    var inputs = document.querySelectorAll("[data-ap-comp]");
+    var external = {};
+    inputs.forEach(function(inp) {
+      var name = inp.getAttribute("data-ap-comp");
+      var max = parseFloat(inp.getAttribute("data-max")) || 0;
+      var val = inp.value.trim();
+      external[name] = { obtained: val === "" ? "" : parseFloat(val), max: max };
+    });
+    var st = el("ap-backlog-save-status");
+    st.innerHTML = '<span style="color:#2563eb">Saving…</span>';
+    server("enterMarks", {
+      rollNo: rollNo, courseCode: courseCode, session: session,
+      attemptNo: attemptNo, facultyId: facultyId,
+      marksMatrix: { external: external }
+    }).then(function(r) {
+      if (r && r.success) {
+        st.innerHTML = '<span style="color:#16a34a">✓ Saved. Status: ' + esc(r.newStatus) + '</span>';
+        // Refresh backlog list
+        setTimeout(function() { renderFacultyBacklog("ap-faculty-backlog-" + facultyId, facultyId); }, 1000);
+      } else {
+        st.innerHTML = '<span style="color:#dc2626">✗ ' + esc(r && r.error) + '</span>';
+      }
+    }).catch(function(e) {
+      st.innerHTML = '<span style="color:#dc2626">✗ ' + esc(e.message) + '</span>';
+    });
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // ADMIN: Alumni tab
+  // ═════════════════════════════════════════════════════════════════════════
+  function renderAdminAlumni(containerId, adminId) {
+    var c = el(containerId);
+    if (!c) return;
+    var html = '<div class="ap-section"><h3 style="margin:0 0 12px">Alumni Management</h3>';
+    html += '<div class="ap-card">';
+    html += '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">';
+    html += '<input type="text" id="ap-alumni-search" class="ap-input" placeholder="Enter roll number..." style="min-width:200px">';
+    html += '<button class="ap-btn ap-btn-primary" onclick="Portal.searchAlumni(\'' + esc(adminId) + '\')">Search</button>';
+    html += '</div>';
+    html += '<div id="ap-alumni-results" style="margin-top:12px"></div>';
+    html += '</div>';
+    html += '<div id="ap-alumni-detail" style="margin-top:12px"></div>';
+    html += '</div>';
+    c.innerHTML = html;
+  }
+
+  function searchAlumni(adminId) {
+    var q = el("ap-alumni-search").value.trim();
+    if (!q) return;
+    var rc = el("ap-alumni-results");
+    rc.innerHTML = '<span style="color:#6b7280">Searching…</span>';
+    server("searchAlumni", { query: q }).then(function(r) {
+      if (!r || !r.success) { rc.innerHTML = '<span style="color:#dc2626">Error</span>'; return; }
+      if (r.results.length === 0) {
+        rc.innerHTML = '<span style="color:#6b7280">No alumni found.</span>';
+        return;
+      }
+      var html = '<div style="font-size:13px">' + r.count + ' result(s):</div>';
+      r.results.forEach(function(s) {
+        html += '<div class="ap-alumni-row" style="cursor:pointer" onclick="Portal.viewAlumniDetail(\'' + esc(s.roll) + '\',\'' + esc(adminId) + '\')">';
+        html += '<strong>' + esc(s.roll) + '</strong> — ' + esc(s.name) + ' (' + esc(s.branch) + ')';
+        html += '<span style="font-size:12px;color:#6b7280">Completed: ' + esc(s.degreeCompletionSession) + '</span>';
+        html += '</div>';
+      });
+      rc.innerHTML = html;
+    }).catch(function(e) { rc.innerHTML = '<span style="color:#dc2626">' + esc(e.message) + '</span>'; });
+  }
+
+  function viewAlumniDetail(rollNo, adminId) {
+    var dc = el("ap-alumni-detail");
+    dc.innerHTML = '<span style="color:#6b7280">Loading…</span>';
+    server("getAlumniDetail", { rollNo: rollNo }).then(function(r) {
+      if (!r || !r.success) { dc.innerHTML = '<span style="color:#dc2626">' + esc(r && r.error) + '</span>'; return; }
+      var html = '<div class="ap-card">';
+      html += '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">';
+      html += '<div><strong>' + esc(r.student.name) + '</strong> (' + esc(rollNo) + ')<br><span style="font-size:12px;color:#6b7280">' + esc(r.student.branch) + ' | Completed: ' + esc(r.degreeCompletionSession) + '</span></div>';
+      html += '<button id="ap-alumni-edit-btn" class="ap-btn ap-btn-warning ap-btn-highlighted" onclick="Portal.toggleAlumniEdit(\'' + esc(rollNo) + '\',\'' + esc(adminId) + '\')">Edit</button>';
+      html += '</div>';
+      html += '<div id="ap-alumni-marks-container">';
+      r.marks.forEach(function(m) {
+        var intS = sumMatrix(m.marksMatrix, "internal");
+        var extS = sumMatrix(m.marksMatrix, "external");
+        html += '<div class="ap-alumni-row" data-attempt="' + m.courseCode + '|' + m.session + '|' + m.attemptNo + '">';
+        html += '<div style="flex:1"><strong>' + esc(m.courseCode) + '</strong> Att ' + m.attemptNo + ' <span style="font-size:11px;color:#6b7280">' + esc(m.session) + '</span></div>';
+        html += '<span class="' + statusClass(m.status) + '">' + esc(m.status) + '</span>';
+        html += '<span style="font-size:12px">Int: ' + intS.obtained + '/' + intS.max + ' Ext: ' + extS.obtained + '/' + extS.max + '</span>';
+        html += '</div>';
+      });
+      html += '</div>';
+      html += '</div>';
+      dc.innerHTML = html;
+      // Store the marks data for editing
+      Portal._alumniMarksData = r.marks;
+      Portal._alumniRollNo = rollNo;
+      Portal._alumniAdminId = adminId;
+      Portal._alumniEditing = false;
+    }).catch(function(e) { dc.innerHTML = '<span style="color:#dc2626">' + esc(e.message) + '</span>'; });
+  }
+
+  function toggleAlumniEdit(rollNo, adminId) {
+    var btn = el("ap-alumni-edit-btn");
+    if (!Portal._alumniEditing) {
+      // Unlock for editing
+      server("unlockAlumniForEdit", { rollNo: rollNo, adminId: adminId }).then(function(r) {
+        if (r && r.success) {
+          // Make marks editable
+          var container = el("ap-alumni-marks-container");
+          var html = "";
+          Portal._alumniMarksData.forEach(function(m, idx) {
+            var ext = m.marksMatrix.external || {};
+            html += '<div class="ap-alumni-row" style="flex-direction:column;align-items:stretch">';
+            html += '<div><strong>' + esc(m.courseCode) + '</strong> Att ' + m.attemptNo + ' (' + esc(m.session) + ')</div>';
+            html += '<div style="display:flex;gap:6px;align-items:center;margin-top:4px;flex-wrap:wrap">';
+            html += '<span style="font-size:12px;color:#6b7280">External components:</span>';
+            for (var k in ext) {
+              html += '<label style="font-size:12px">' + esc(k) + ' (/' + ext[k].max + '): ';
+              html += '<input type="number" class="ap-input" style="min-width:60px" data-ap-alumni-comp="' + idx + '|' + k + '" data-max="' + ext[k].max + '" value="' + (ext[k].obtained || "") + '"></label>';
+            }
+            html += '</div></div>';
+          });
+          container.innerHTML = html;
+          btn.textContent = "Save";
+          btn.className = "ap-btn ap-btn-success ap-btn-highlighted";
+          Portal._alumniEditing = true;
+        }
+      }).catch(function(e) { alert("Unlock failed: " + e.message); });
+    } else {
+      // Save + re-archive
+      var marks = [];
+      Portal._alumniMarksData.forEach(function(m, idx) {
+        var ext = JSON.parse(JSON.stringify(m.marksMatrix.external || {}));
+        var inputs = document.querySelectorAll('[data-ap-alumni-comp^="' + idx + '|"]');
+        inputs.forEach(function(inp) {
+          var key = inp.getAttribute("data-ap-alumni-comp").split("|")[1];
+          ext[key].obtained = inp.value === "" ? "" : parseFloat(inp.value);
+        });
+        marks.push({
+          courseCode: m.courseCode,
+          session: m.session,
+          attemptNo: m.attemptNo,
+          marksMatrix: { internal: m.marksMatrix.internal, external: ext }
+        });
+      });
+      server("saveAlumniEdits", { rollNo: rollNo, adminId: adminId, marks: marks }).then(function(r) {
+        if (r && r.success) {
+          alert("Saved " + r.savedCount + " rows. Re-archived.");
+          Portal._alumniEditing = false;
+          viewAlumniDetail(rollNo, adminId); // refresh
+        } else {
+          alert("Save failed: " + (r && r.error));
+        }
+      }).catch(function(e) { alert("Save failed: " + e.message); });
+    }
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // ADMIN: Pending Approvals ()
+  // ═════════════════════════════════════════════════════════════════════════
+  function renderAdminApprovals(containerId, adminId) {
+    var c = el(containerId);
+    if (!c) return;
+    c.innerHTML = '<span style="color:#6b7280">Loading pending approvals…</span>';
+    server("getPendingApprovals", {}).then(function(r) {
+      if (!r || !r.success) { c.innerHTML = '<span style="color:#dc2626">Error</span>'; return; }
+      var html = '<div class="ap-section"><h3 style="margin:0 0 12px">Pending Approvals (' + r.count + ')</h3>';
+      if (r.count === 0) {
+        html += '<div style="padding:14px;color:#6b7280">No pending requests.</div>';
+      } else {
+        html += '<button class="ap-btn ap-btn-success" style="margin-bottom:12px" onclick="Portal.bulkApprove(\'' + esc(adminId) + '\')">Bulk Approve Semester Updates</button>';
+        r.pending.forEach(function(p) {
+          var payload = p.payloadParsed || {};
+          html += '<div class="ap-card">';
+          html += '<div style="display:flex;justify-content:space-between;align-items:center">';
+          html += '<div><strong>' + esc(p.rollNo) + '</strong> — ' + esc(p.studentName) + '<br><span style="font-size:12px;color:#6b7280">' + esc(p.requestType) + ' | ' + esc(p.requestedAt) + '</span></div>';
+          html += '<div style="display:flex;gap:6px">';
+          html += '<button class="ap-btn ap-btn-success" onclick="Portal.approveRequest(\'' + esc(p.requestId) + '\',\'' + esc(adminId) + '\')">Approve</button>';
+          html += '<button class="ap-btn ap-btn-danger" onclick="Portal.rejectRequest(\'' + esc(p.requestId) + '\',\'' + esc(adminId) + '\')">Reject</button>';
+          html += '</div></div>';
+          html += '<div style="margin-top:8px;font-size:13px">' + esc(payload.field || "") + ': ' + esc(payload.old || "") + ' → <strong>' + esc(payload.new || "") + '</strong></div>';
+          html += '</div>';
+        });
+      }
+      html += '</div>';
+      c.innerHTML = html;
+    }).catch(function(e) { c.innerHTML = '<span style="color:#dc2626">' + esc(e.message) + '</span>'; });
+  }
+  function approveRequest(reqId, adminId) {
+    server("approveRequest", { requestId: reqId, adminId: adminId }).then(function(r) {
+      alert(r && r.success ? "Approved" : "Failed: " + (r && r.error));
+      renderAdminApprovals("ap-admin-approvals-" + adminId, adminId);
+    }).catch(function(e) { alert("Error: " + e.message); });
+  }
+  function rejectRequest(reqId, adminId) {
+    var notes = prompt("Rejection reason (optional):") || "";
+    server("rejectRequest", { requestId: reqId, adminId: adminId, reviewNotes: notes }).then(function(r) {
+      alert(r && r.success ? "Rejected" : "Failed: " + (r && r.error));
+      renderAdminApprovals("ap-admin-approvals-" + adminId, adminId);
+    }).catch(function(e) { alert("Error: " + e.message); });
+  }
+  function bulkApprove(adminId) {
+    if (!confirm("Bulk approve ALL pending semester update requests?")) return;
+    server("bulkApproveSemesterUpdates", { adminId: adminId }).then(function(r) {
+      alert(r && r.success ? "Approved " + r.approved + ", failed " + r.failed : "Error");
+      renderAdminApprovals("ap-admin-approvals-" + adminId, adminId);
+    }).catch(function(e) { alert("Error: " + e.message); });
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // ADMIN: Start new semester ()
+  // ═════════════════════════════════════════════════════════════════════════
+  function renderAdminStartSemester(containerId, adminId) {
+    var c = el(containerId);
+    if (!c) return;
+    var html = '<div class="ap-section"><h3 style="margin:0 0 12px">Start New Semester ()</h3>';
+    html += '<div class="ap-card">';
+    html += '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">';
+    html += '<select id="ap-sem-type" class="ap-input"><option value="odd">Odd</option><option value="even">Even</option></select>';
+    html += '<input type="text" id="ap-sem-session" class="ap-input" placeholder="Session (e.g. 2026-27)">';
+    html += '<button class="ap-btn ap-btn-primary" onclick="Portal.startSemester(\'' + esc(adminId) + '\')">Start Semester</button>';
+    html += '</div>';
+    html += '<div id="ap-sem-start-status" style="margin-top:8px;font-size:13px"></div>';
+    html += '</div>';
+    html += '<div class="ap-card" style="margin-top:12px">';
+    html += '<h4 style="margin:0 0 8px">Backlog Auto-Registration (Batch)</h4>';
+    html += '<button class="ap-btn ap-btn-warning" onclick="Portal.runBacklogAutoReg(\'' + esc(adminId) + '\')">Run for All Eligible Students</button>';
+    html += '<div id="ap-backlog-batch-status" style="margin-top:8px;font-size:13px"></div>';
+    html += '</div>';
+    html += '</div>';
+    c.innerHTML = html;
+  }
+  function startSemester(adminId) {
+    var type = el("ap-sem-type").value;
+    var session = el("ap-sem-session").value.trim();
+    if (!session) { alert("Session required"); return; }
+    server("startNewSemester", { semesterType: type, session: session, initiatedBy: adminId }).then(function(r) {
+      el("ap-sem-start-status").innerHTML = r && r.success
+        ? '<span style="color:#16a34a">✓ ' + esc(r.message) + '</span>'
+        : '<span style="color:#dc2626">✗ ' + esc(r && r.error) + '</span>';
+    }).catch(function(e) { el("ap-sem-start-status").innerHTML = '<span style="color:#dc2626">' + esc(e.message) + '</span>'; });
+  }
+  function runBacklogAutoReg(adminId) {
+    el("ap-backlog-batch-status").innerHTML = '<span style="color:#2563eb">Running…</span>';
+    server("runBacklogAutoRegForAll", { adminId: adminId }).then(function(r) {
+      el("ap-backlog-batch-status").innerHTML = r && r.success
+        ? '<span style="color:#16a34a">✓ ' + esc(r.message) + '</span>'
+        : '<span style="color:#dc2626">✗ ' + esc(r && r.error) + '</span>';
+    }).catch(function(e) { el("ap-backlog-batch-status").innerHTML = '<span style="color:#dc2626">' + esc(e.message) + '</span>'; });
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // NAV INJECTION — adds buttons + containers to existing dashboards
+  // ═════════════════════════════════════════════════════════════════════════
+  function injectStudentNav(rollNo, currentSem) {
+    var dash = el("student-dashboard");
+    if (!dash) return;
+    // Add banner container at top
+    if (!el("ap-student-banner")) {
+      var banner = document.createElement("div");
+      banner.id = "ap-student-banner";
+      dash.insertBefore(banner, dash.firstChild.nextSibling);
+      renderStudentCaseBanner("ap-student-banner", rollNo);
+    }
+    // Add marks tab button + container
+    var nav = dash.querySelector(".dashboard-tabs, .tab-nav, nav");
+    if (nav && !el("ap-student-marks-btn")) {
+      var btn = document.createElement("button");
+      btn.id = "ap-student-marks-btn";
+      btn.className = "ap-tab-btn";
+      btn.textContent = "Marks ";
+      btn.onclick = function() {
+        var cont = el("ap-student-marks-container");
+        if (!cont) {
+          cont = document.createElement("div");
+          cont.id = "ap-student-marks-container";
+          cont.className = "ap-section";
+          dash.appendChild(cont);
+        }
+        // Hide other tabs
+        dash.querySelectorAll("[id^='student-tab-']").forEach(function(t) { t.classList.add("hidden"); });
+        cont.classList.remove("hidden");
+        renderStudentMarksV13("ap-student-marks-container", rollNo);
+      };
+      nav.appendChild(btn);
+    }
+    // Add semester update form to profile tab
+    var profile = el("student-tab-profile");
+    if (profile && !el("ap-sem-update-form")) {
+      var form = document.createElement("div");
+      form.id = "ap-sem-update-form";
+      profile.appendChild(form);
+      renderSemesterUpdateForm("ap-sem-update-form", rollNo, currentSem);
+    }
+  }
+
+  function injectFacultyNav(facultyId) {
+    var dash = el("faculty-dashboard");
+    if (!dash) return;
+    var nav = dash.querySelector(".dashboard-tabs, .tab-nav, nav");
+    if (nav && !el("ap-faculty-backlog-btn")) {
+      var btn = document.createElement("button");
+      btn.id = "ap-faculty-backlog-btn";
+      btn.className = "ap-tab-btn";
+      btn.textContent = "Backlog ";
+      btn.onclick = function() {
+        var cont = el("ap-faculty-backlog-" + facultyId);
+        if (!cont) {
+          cont = document.createElement("div");
+          cont.id = "ap-faculty-backlog-" + facultyId;
+          cont.className = "ap-section";
+          dash.appendChild(cont);
+        }
+        dash.querySelectorAll("[id^='faculty-tab-']").forEach(function(t) { t.classList.add("hidden"); });
+        cont.classList.remove("hidden");
+        renderFacultyBacklog("ap-faculty-backlog-" + facultyId, facultyId);
+      };
+      nav.appendChild(btn);
+    }
+  }
+
+  function injectAdminNav(adminId) {
+    var dash = el("admin-dashboard");
+    if (!dash) return;
+    var nav = dash.querySelector(".dashboard-tabs, .tab-nav, nav");
+    if (!nav) return;
+    var tabs = [
+      { id: "approvals", label: "Approvals ", render: function() {
+        var c = el("ap-admin-approvals-" + adminId);
+        if (!c) { c = document.createElement("div"); c.id = "ap-admin-approvals-" + adminId; c.className = "ap-section"; dash.appendChild(c); }
+        dash.querySelectorAll("[id^='admin-tab-']").forEach(function(t) { t.classList.add("hidden"); });
+        c.classList.remove("hidden");
+        renderAdminApprovals("ap-admin-approvals-" + adminId, adminId);
+      }},
+      { id: "alumni", label: "Alumni ", render: function() {
+        var c = el("ap-admin-alumni-" + adminId);
+        if (!c) { c = document.createElement("div"); c.id = "ap-admin-alumni-" + adminId; c.className = "ap-section"; dash.appendChild(c); }
+        dash.querySelectorAll("[id^='admin-tab-']").forEach(function(t) { t.classList.add("hidden"); });
+        c.classList.remove("hidden");
+        renderAdminAlumni("ap-admin-alumni-" + adminId, adminId);
+      }},
+      { id: "startsem", label: "New Semester ", render: function() {
+        var c = el("ap-admin-startsem-" + adminId);
+        if (!c) { c = document.createElement("div"); c.id = "ap-admin-startsem-" + adminId; c.className = "ap-section"; dash.appendChild(c); }
+        dash.querySelectorAll("[id^='admin-tab-']").forEach(function(t) { t.classList.add("hidden"); });
+        c.classList.remove("hidden");
+        renderAdminStartSemester("ap-admin-startsem-" + adminId, adminId);
+      }}
+    ];
+    tabs.forEach(function(t) {
+      if (el("ap-admin-" + t.id + "-btn")) return;
+      var btn = document.createElement("button");
+      btn.id = "ap-admin-" + t.id + "-btn";
+      btn.className = "ap-tab-btn";
+      btn.textContent = t.label;
+      btn.onclick = t.render;
+      nav.appendChild(btn);
+    });
+  }
+
+  // ─── Public API ──────────────────────────────────────────────────────────
+  return {
+    injectStudentNav: injectStudentNav,
+    injectFacultyNav: injectFacultyNav,
+    injectAdminNav: injectAdminNav,
+    submitSemesterUpdate: submitSemesterUpdate,
+    searchAlumni: searchAlumni,
+    viewAlumniDetail: viewAlumniDetail,
+    toggleAlumniEdit: toggleAlumniEdit,
+    approveRequest: approveRequest,
+    rejectRequest: rejectRequest,
+    bulkApprove: bulkApprove,
+    startSemester: startSemester,
+    runBacklogAutoReg: runBacklogAutoReg,
+    openBacklogMarksEntry: openBacklogMarksEntry,
+    saveBacklogMarks: saveBacklogMarks
+  };
+})();
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AUTO-INJECTOR — detects when dashboards become visible and injects
+// the nav buttons. Polls every 800ms (lightweight). No modification to
+// v12.85's login flow required.
+// ═══════════════════════════════════════════════════════════════════════════
+(function autoInject() {
+  var injected = { student: false, faculty: false, admin: false };
+  function isVisible(id) {
+    var e = document.getElementById(id);
+    return e && !e.classList.contains("hidden") && e.offsetParent !== null;
+  }
+  function getStudentInfo() {
+    // Try to read roll + semester from the existing student dashboard elements
+    var roll = "";
+    try {
+      var disp = document.getElementById("student-name-display");
+      if (disp) roll = disp.getAttribute("data-roll") || disp.getAttribute("data-rollno") || "";
+    } catch(e) {}
+    if (!roll) {
+      // Fallback: look for any element with data-roll
+      var e = document.querySelector("[data-roll]");
+      if (e) roll = e.getAttribute("data-roll") || "";
+    }
+    var sem = "";
+    try {
+      var grid = document.getElementById("student-info-grid");
+      if (grid) {
+        var txt = grid.textContent || "";
+        var m = txt.match(/Semester[^0-9]*(\d)/i);
+        if (m) sem = m[1];
+      }
+    } catch(e) {}
+    return { roll: roll, sem: sem };
+  }
+  function tick() {
+    try {
+      if (!injected.student && isVisible("student-dashboard")) {
+        var info = getStudentInfo();
+        if (info.roll) {
+          Portal.injectStudentNav(info.roll, info.sem);
+          injected.student = true;
+        }
+      }
+      if (!injected.faculty && isVisible("faculty-dashboard")) {
+        var fId = "";
+        try {
+          var fd = document.getElementById("faculty-name-display");
+          if (fd) fId = fd.getAttribute("data-facultyid") || fd.getAttribute("data-fac-id") || "";
+        } catch(e) {}
+        if (!fId) {
+          var fe = document.querySelector("[data-facultyid]");
+          if (fe) fId = fe.getAttribute("data-facultyid") || "";
+        }
+        if (fId) { Portal.injectFacultyNav(fId); injected.faculty = true; }
+      }
+      if (!injected.admin && isVisible("admin-dashboard")) {
+        var aId = "admin";
+        try {
+          var ad = document.getElementById("admin-id");
+          if (ad && ad.value) aId = ad.value;
+        } catch(e) {}
+        Portal.injectAdminNav(aId);
+        injected.admin = true;
+      }
+      // Reset injection flags when dashboard hidden (so re-login re-injects)
+      if (!isVisible("student-dashboard")) injected.student = false;
+      if (!isVisible("faculty-dashboard")) injected.faculty = false;
+      if (!isVisible("admin-dashboard")) injected.admin = false;
+    } catch(e) { /* silent — auto-inject is best-effort */ }
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", function() { setInterval(tick, 800); });
+  } else {
+    setInterval(tick, 800);
+  }
+})();
+</script>
+
+
 </body>
 </html>
