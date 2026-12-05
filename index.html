@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <!--
-  GPM ACADEMIC PORTAL — Frontend v16.34 (End Semester: accurate dialog, all-branch routine PDF before archive, surfaced step status)
+  GPM ACADEMIC PORTAL — Frontend v16.36 (Reports auto-pick active session via autoPickSessionBatch; student-courses promise-cache getStudentCoursesCached across tabs)
   Build: 2026-11-18
   Version: v16.20 (Two confirmed backend bugs. (1) "when external marks of term work is saved then internal got lost and vice versa" STILL happens after v16.19 — cell JSON proved termWork.internal={} while external={End Sem (TW)}. The saveMarksBatch merge logic was correct but findMarksRow read a STALE cell (didn't see the previous save's write) → merged matrix lacked the other section → writeMarksToSheet wiped it. Fix: writeMarksToSheet does its own flush+fresh read before writing and PRESERVES the other section from that read (if saving internal and passed matrix has no external but cell does, keep cell's external, and vice versa); saveMarksBatch flushes at start + passes matrixSection. (2) Foil crash "(co.ctAvg||0).toFixed is not a function" — CO attainment object stored ctAvg/etc as STRINGS via .toFixed(2), HTML consumer calls .toFixed(2) again → fails. Fixed: store raw NUMBERS. "unable to load term works marks in marks tab" was a consequence of bug 1 — internal was empty in the cell. All fixes are backend-only — redeploy the .gs.)
   UI feature modules:
@@ -5116,6 +5116,27 @@ document.getElementById('btn-student-login').addEventListener('click', async () 
   }
 });
 
+// v16.36: promise-cache for the student's registered courses. The Feedback tab router fires
+// BOTH loadStudentCoFeedbackTab + loadStudentFeedbackTab in parallel (each used to call
+// getStudentCourses), and loadStudentTimetable re-fetched on every filter change — so opening a
+// student tab meant several redundant getStudentCourses round-trips (each = 3 backend sheet
+// reads). The cache holds the in-flight Promise for ~60s so parallel callers SHARE one apiCall,
+// and revisiting a tab within 60s is instant. Invalidated on student logout.
+var _stuCoursesCache = { roll: null, ts: 0, promise: null };
+var _STU_COURSES_TTL_MS = 60000;
+function invalidateStudentCoursesCache() { _stuCoursesCache = { roll: null, ts: 0, promise: null }; }
+function getStudentCoursesCached(force) {
+  if (!currentUser) return Promise.resolve({ success: false, error: 'not logged in' });
+  var now = Date.now();
+  if (!force && _stuCoursesCache.roll === currentUser.roll && _stuCoursesCache.promise &&
+      (now - _stuCoursesCache.ts) < _STU_COURSES_TTL_MS) {
+    return _stuCoursesCache.promise;   // share the in-flight / resolved promise
+  }
+  var p = apiCall('getStudentCourses', { roll: currentUser.roll });
+  _stuCoursesCache = { roll: currentUser.roll, ts: now, promise: p };
+  return p;
+}
+
 // v12.80: SPEED OPTIMIZED — only load Profile immediately.
 // All other tabs load on-demand when clicked (handled by the tab system).
 function showStudentDashboard() {
@@ -5447,6 +5468,7 @@ document.getElementById('btn-student-logout').addEventListener('click', () => {
   document.getElementById('student-roll-branch').value = '';
   document.getElementById('student-roll-year').value = '';
   document.getElementById('student-pass').value = '';
+  invalidateStudentCoursesCache();
   currentUser = null;
   currentRole = null;
 });
@@ -6383,7 +6405,7 @@ async function loadStudentFeedbackTab() {
   }
 
   // 2. Fetch the student's registered courses
-  const cr = await apiCall('getStudentCourses', { roll: currentUser.roll });
+  const cr = await getStudentCoursesCached();
   if (!cr.success) {
     if (wrap) wrap.innerHTML = '<div class="alert alert-danger">Failed to load courses: ' + (cr.error || 'unknown') + '</div>';
     return;
@@ -6582,7 +6604,7 @@ async function loadStudentCoFeedbackTab() {
   var eligibility = elig.success ? (elig.eligibility || {}) : {};
 
   // 2. Fetch student's registered courses
-  var cr = await apiCall('getStudentCourses', { roll: currentUser.roll });
+  var cr = await getStudentCoursesCached();
   if (!cr.success) {
     if (wrap) wrap.innerHTML = '<div class="alert alert-danger">Failed to load courses: ' + escapeHtml(cr.error || 'unknown') + '</div>';
     return;
@@ -6980,16 +7002,33 @@ async function loadHodFeedbackForCourse() {
 // and uploads it to Drive. Similar to marks foil format.
 // role='hod' uses HOD course dropdown; default uses faculty dropdown.
 // v12.55: header now matches marks foil exactly (Semester+Batch row first,
-// then Subject Name+Subject Code row) + batch is prompted like marks foil.
+// then Subject Name+Subject Code row). v16.36: batch is AUTO-PICKED (no popup).
+// v16.36: auto-pick the active academic session for report headers — NO popup. Prefers the
+// configured active semester (current_session, e.g. "Odd 2026-27"); falls back to deriving the
+// academic year from today's date (Jul→Jun cycle, e.g. Dec 2026 → "2026-27"). Returns the
+// batch-year string "YYYY-YY" — the Odd/Even prefix is resolved server-side via resolveSession.
+async function autoPickSessionBatch() {
+  try {
+    var cs = await apiCall('getCurrentSemester', {});
+    if (cs && cs.success && cs.session) {
+      var m = String(cs.session).match(/\d{4}\s*-\s*\d{2}/);
+      if (m) return m[0].replace(/\s+/g, '');
+    }
+  } catch(e) {}
+  var _now = new Date();
+  var _y = _now.getFullYear();
+  var _m = _now.getMonth(); // 0-11
+  return (_m >= 6) ? (_y + '-' + String(_y + 1).slice(-2)) : ((_y - 1) + '-' + String(_y).slice(-2));
+}
+
 async function downloadFeedbackReport(role) {
   var selId = (role === 'hod') ? 'hod-fb-course' : 'faculty-fb-course';
   var sel = document.getElementById(selId);
   if (!sel || !sel.value) { showToast('Select a course first'); return; }
   var courseCode = sel.value;
 
-  // v12.55: prompt for batch (same as marks foil)
-  var batch = prompt('Enter batch (e.g. 2024-27):', '2024-27');
-  if (!batch) return;
+  // v16.36: auto-pick the active session batch (no popup).
+  var batch = await autoPickSessionBatch();
 
   showToast('Generating feedback report…');
   var ok = await ensurePdfLoaded();
@@ -7672,6 +7711,8 @@ async function loadAdminFeedbackSummary() {
     return;
   }
   renderFeedbackSummaryTable(wrap, r.summary || [], r.questions || _feedbackQuestions, true);
+  // v16.35: also render the per-course CO feedback summary (previously absent from the admin tab).
+  renderCoFeedbackSummaryTable(wrap, r.coSummary || [], r.maxCos || 0);
 
   } catch(e) {
     console.error("loadAdminFeedbackSummary error:", e);
@@ -7761,6 +7802,52 @@ function renderFeedbackSummaryTable(wrap, summary, questions, showFaculty) {
       <span style="color:var(--danger);font-weight:600">red &lt; 3</span>
     </div>
   `;
+}
+
+// v16.35: render the per-course CO feedback summary table (1-3 scale) below the TL summary.
+// One row per course that has CO feedback (matching the admin's semester/department filter);
+// columns CO1..COmax show the average student CO rating (1-3), colour-coded. This makes CO
+// feedback visible in the admin Feedback tab — previously the admin tab showed TL summary only.
+function renderCoFeedbackSummaryTable(wrap, coSummary, maxCos) {
+  if (!wrap) return;
+  var section = '<div style="margin-top:18px">' +
+    '<div style="font-weight:700;color:var(--navy);margin-bottom:6px">CO Feedback (1-3 scale)</div>';
+  if (!coSummary || coSummary.length === 0 || !maxCos) {
+    section += '<div class="alert alert-info">No CO feedback submitted for any course yet (for the selected filter).</div>';
+    section += '</div>';
+    wrap.innerHTML += section;
+    return;
+  }
+  var headerCells = '';
+  for (var j = 1; j <= maxCos; j++) {
+    headerCells += '<th style="text-align:center">CO' + j + '</th>';
+  }
+  var rows = coSummary.map(function(s) {
+    var cells = '';
+    for (var k = 1; k <= maxCos; k++) {
+      var key = 'CO' + k;
+      var v = s.cos ? Number(s.cos[key] || 0) : 0;
+      if (!v) {
+        cells += '<td class="score-empty">—</td>';
+      } else {
+        var cls = v >= 2.5 ? 'score-high' : (v >= 2 ? 'score-mid' : 'score-low');
+        cells += '<td class="' + cls + '" style="text-align:center;font-weight:700">' + v.toFixed(2) + '</td>';
+      }
+    }
+    var courseCell = '<td class="course-cell">' +
+      '<div>' + escapeHtml(s.courseCode) + '</div>' +
+      '<div style="font-size:11px;color:var(--gray-600);font-weight:400">' + escapeHtml(s.courseName || '') + '</div>' +
+      '<div style="font-size:10px;color:var(--gray-400);font-weight:400">Sem ' + escapeHtml(s.semester || '—') + ' · Dept ' + escapeHtml(s.department || '—') + ' · ' + s.totalResponses + ' response' + (s.totalResponses === 1 ? '' : 's') + '</div>' +
+    '</td>';
+    return '<tr>' + courseCell + cells + '</tr>';
+  }).join('');
+  section += '<div style="overflow-x:auto"><table><thead><tr>' +
+    '<th rowspan="2">Course</th>' +
+    '<th colspan="' + maxCos + '" style="background:var(--navy-mid)">CO Attainment (1-3 scale)</th>' +
+    '</tr><tr>' + headerCells + '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
+    '<div style="font-size:11px;color:var(--gray-600);margin-top:8px">Colour key: <span style="color:var(--success);font-weight:600">green ≥ 2.5</span> · <span style="color:var(--warning);font-weight:600">amber 2-2.49</span> · <span style="color:var(--danger);font-weight:600">red &lt; 2</span></div>';
+  section += '</div>';
+  wrap.innerHTML += section;
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -9942,9 +10029,8 @@ async function downloadAttendanceReport() {
   const branch = courseSel?.selectedOptions[0]?.dataset.branch || '';
   const sessionType = document.getElementById('fac-att-session-type')?.value || 'theory';
   if (!courseCode) { showToast('Select a course first'); return; }
-  // Prompt for batch (same as marks foil)
-  var batch = prompt('Enter batch (e.g. 2024-27):', '2024-27');
-  if (!batch) return;
+  // v16.36: auto-pick the active session batch (no popup).
+  var batch = await autoPickSessionBatch();
 
   // Fetch saved summary
   const ar = await apiCall('getAttendanceSummary', { courseCode, semester, branch, sessionType });
@@ -10610,7 +10696,7 @@ async function loadStudentCourses() {
   const wrap = document.getElementById('student-courses-list');
   if (!wrap) return;
   wrap.innerHTML = '<div style="color:var(--gray-400);padding:18px;text-align:center">Loading…</div>';
-  const r = await apiCall('getStudentCourses', { roll: currentUser.roll });
+  const r = await getStudentCoursesCached();
   if (!r.success) { wrap.innerHTML = '<div class="alert alert-danger">Failed: ' + (r.error||'unknown') + '</div>'; return; }
   // v12.49: dedup by courseCode — a student should never see the same course twice.
   const list = dedupCourses(r.courses || [], 'code');
@@ -10654,7 +10740,7 @@ async function loadStudentTimetable() {
   var existingFilter = wrap.querySelector('#stu-tt-course');
   if (!existingFilter) {
     // Build course filter on first load
-    var cr = await apiCall('getStudentCourses', { roll: currentUser.roll });
+    var cr = await getStudentCoursesCached();
     // v12.49: dedup by courseCode so the filter dropdown doesn't have duplicates
     var courses = dedupCourses((cr.success && cr.courses) ? cr.courses : [], 'code');
     var filterHtml = '<div class="fb-filters" style="margin-bottom:10px"><div class="field"><label>Filter by Course</label><select id="stu-tt-course" onchange="loadStudentTimetable()"><option value="">All Courses</option>';
@@ -10668,7 +10754,7 @@ async function loadStudentTimetable() {
     filterDiv.innerHTML = '<div class="fb-filters" style="margin-bottom:10px"><div class="field"><label>Filter by Course</label><select id="stu-tt-course" onchange="loadStudentTimetable()"><option value="">All Courses</option></select></div></div>';
     wrap.insertBefore(filterDiv.firstChild, wrap.firstChild);
     // Re-populate dropdown
-    var cr2 = await apiCall('getStudentCourses', { roll: currentUser.roll });
+    var cr2 = await getStudentCoursesCached();
     // v12.49: dedup by courseCode
     var courses2 = dedupCourses((cr2.success && cr2.courses) ? cr2.courses : [], 'code');
     var sel = document.getElementById('stu-tt-course');
