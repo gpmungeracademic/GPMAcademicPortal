@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <!--
-  GPM ACADEMIC PORTAL — Frontend v16.32 (Attainment /3 continuous; average-obtained-marks label; centered foil columns)
+  GPM ACADEMIC PORTAL — Frontend v16.34 (End Semester: accurate dialog, all-branch routine PDF before archive, surfaced step status)
   Build: 2026-11-18
   Version: v16.20 (Two confirmed backend bugs. (1) "when external marks of term work is saved then internal got lost and vice versa" STILL happens after v16.19 — cell JSON proved termWork.internal={} while external={End Sem (TW)}. The saveMarksBatch merge logic was correct but findMarksRow read a STALE cell (didn't see the previous save's write) → merged matrix lacked the other section → writeMarksToSheet wiped it. Fix: writeMarksToSheet does its own flush+fresh read before writing and PRESERVES the other section from that read (if saving internal and passed matrix has no external but cell does, keep cell's external, and vice versa); saveMarksBatch flushes at start + passes matrixSection. (2) Foil crash "(co.ctAvg||0).toFixed is not a function" — CO attainment object stored ctAvg/etc as STRINGS via .toFixed(2), HTML consumer calls .toFixed(2) again → fails. Fixed: store raw NUMBERS. "unable to load term works marks in marks tab" was a consequence of bug 1 — internal was empty in the cell. All fixes are backend-only — redeploy the .gs.)
   UI feature modules:
@@ -3216,8 +3216,8 @@ input[type=number] {
               <li>Odd session → archives Sem 1, 3, 5 data</li>
               <li>Even session → archives Sem 2, 4, 6 data</li>
             </ul>
-            The following sheets are copied to archive sheets (Archive_&lt;Type&gt;_&lt;Year&gt;_&lt;SheetName&gt;) and then cleared from live sheets:
-            Timetable, Marks, CourseAssignments, CourseRegistration, Attendance, Feedback, CO Feedback, InternalResults.
+            The following sheets are copied to archive sheets (Archive_&lt;Type&gt;_&lt;Year&gt;_&lt;SheetName&gt;) and then the archived rows are REMOVED from the live sheets (headers and rows for other semesters / PENDING approvals are kept):
+            Timetable, CourseAssignments, Attendance, Feedback, CO Feedback, InternalResults, MarksComponentCoMap, and resolved (APPROVED/REJECTED) approvals. Student MARKS are NOT archived or cleared — they are permanent records.
           </div>
           <button class="btn btn-danger" onclick="endSemester()">End Session &amp; Archive All Data</button>
         </div>
@@ -5430,6 +5430,12 @@ function showAdminDashboard() {
     if (parent) initTabs(parent);
   });
   // v12.80: Only load first tab (Semester) — other tabs load on-demand
+  // v16.33 FIX: this loadSemesterManagement() call was MISSING (the sibling dashboards all
+  // load their first tab — loadStudentProfile/loadFacultyProfile/loadHodStudents — but admin's
+  // was dropped, leaving only the comment). Result: the active Semester tab's "Current Semester
+  // Status" stayed stuck at "Loading…" until the user manually clicked the tab, so the current
+  // semester appeared unable to load. Now load it on dashboard show, matching the other three.
+  loadSemesterManagement();
 }
 
 // Logout Buttons
@@ -7228,56 +7234,50 @@ async function initiateSemester() {
 }
 
 async function endSemester() {
-  // v9.5: Archive ALL semester data for the session (auto-derive from type).
-  // v10.8: Also generates faculty documents + all-branch routine PDF automatically.
-  if (!confirm('End the current session?\n\nThis will:\n• Archive ALL semester data (Odd → Sem 1,3,5 / Even → Sem 2,4,6)\n• Copy Timetable/Marks/etc. to archive sheets + clear live sheets\n• Generate faculty profile documents (.pdf) and upload to Drive\n• Mark the session as "ended"\n\nThis action CANNOT be undone. Make sure all marks + attendance are finalized.')) return;
+  // v9.5: Archive semester data for the session (auto-derive Odd→1,3,5 / Even→2,4,6).
+  // v10.8: Also generates an all-branch routine PDF + faculty profile documents.
+  // v16.34 D1/D2: dialog wording corrected — Marks are NOT archived; only the matching rows
+  //   are removed from live sheets (headers + other-semester / PENDING rows kept). Previously
+  //   the dialog said "Copy Timetable/Marks/etc. … + clear live sheets" which was wrong.
+  // v16.34 D3: routine PDF now exports ALL branches via downloadAllRoutinesPDF() (one multi-page
+  //   PDF, no per-branch download storm, no `break` after the first branch) AND runs BEFORE
+  //   archiving — the old Step 2 ran after archiving, by which point the ended session's
+  //   Timetable rows had been deleted from the live sheet, so getTimetableGrid found nothing and
+  //   the routine PDF was silently empty.
+  // v16.34 D4: the final toast now reports the real outcome of the routine-PDF and faculty-doc
+  //   steps (ok / failed / skipped) instead of always claiming "Faculty docs generated".
+  // v16.34 D5: step labels now match the reordered steps (1/3 routine PDF → 2/3 archive → 3/3 docs).
+  if (!confirm('End the current session?\n\nThis will:\n• Archive semester data for Odd (Sem 1,3,5) / Even (Sem 2,4,6): Timetable, CourseAssignments, Attendance, Feedback, CO-Feedback, InternalResults, MarksComponentCoMap, and resolved (APPROVED/REJECTED) approvals.\n• Copy those rows to archive sheets (Archive_<Type>_<Session>_<Sheet>), then REMOVE the archived rows from the live sheets. Headers and rows for other semesters / PENDING approvals are kept.\n• Student MARKS are NOT archived or cleared — they are permanent records.\n• Generate an all-branch routine PDF (one page per branch × semester) and faculty profile documents, uploaded to Drive.\n• Mark the session as "ended".\n\nThis action CANNOT be undone. Make sure all marks + attendance are finalized.')) return;
   try {
-    showToast('Step 1/3: Archiving session data…');
+    // Step 1/3 — All-branch routine PDF BEFORE archiving, while the ending session's timetable
+    // rows are still on the live sheet. downloadAllRoutinesPDF() builds a single multi-page PDF
+    // (one page per branch × semester that has data) — every branch included, one download.
+    var routineStatus = 'skipped';
+    try {
+      showToast('Step 1/3: Generating all-branch routine PDF…');
+      await downloadAllRoutinesPDF();
+      routineStatus = 'ok';
+    } catch(e) { routineStatus = 'failed: ' + e.message; }
+
+    // Step 2/3 — Archive the session data + mark the session ended. Marks are NOT touched.
+    showToast('Step 2/3: Archiving session data…');
     var r = await apiCall('endSemester', {
       initiatedBy: (currentUser && currentUser.adminId) || 'admin'
     });
     if (!r.success) { showToast('End session failed: ' + (r.error || 'unknown')); return; }
     var archivedCount = (r.archiveResults || []).filter(function(a){return a.status==='archived';}).length;
-    showToast('Archived ' + archivedCount + ' sheets. Step 2/3: Generating routine PDF…');
+    var skippedCount  = (r.archiveResults || []).filter(function(a){return a.status==='skipped';}).length;
 
-    // v10.8: Step 2 — Generate all-branch routine PDF and upload to Drive
+    // Step 3/3 — Faculty profile documents, uploaded to Drive.
+    var facultyStatus = 'skipped';
     try {
-      var cs = await apiCall('getCurrentSemester', {});
-      if (cs.success && cs.session) {
-        var semType = cs.semesterType;
-        var session = cs.session;
-        var semNumbers = (semType === 'odd') ? ['1','3','5'] : ['2','4','6'];
-        // Generate routine PDF for each semester number
-        for (var si = 0; si < semNumbers.length; si++) {
-          var semNo = semNumbers[si];
-          var branches = ['CE','CSE','EE','EC','FTS','ME'];
-          for (var bi = 0; bi < branches.length; bi++) {
-            var branch = branches[bi];
-            var gr = await apiCall('getTimetableGrid', { semester: semNo, branch: branch, batch: session });
-            if (!gr.success || !gr.grid) continue;
-            // Check if any data exists
-            var hasAny = false;
-            (gr.days || []).forEach(function(d) { (gr.timeSlots || []).forEach(function(ts) {
-              if (gr.grid[d] && gr.grid[d][ts] && gr.grid[d][ts] !== 'RECESS') hasAny = true;
-            }); });
-            if (!hasAny) continue;
-            // Store for potential download
-            window._timetableGridData = { grid: gr.grid, days: gr.days, timeSlots: gr.timeSlots, header: gr.header };
-            // Generate PDF
-            await exportTimetablePDF();
-            break; // One branch is enough for the auto-export; admin can download all manually
-          }
-        }
-      }
-    } catch(e) { /* routine PDF is optional — don't block on it */ }
-
-    // v10.8: Step 3 — Generate faculty documents and upload to Drive
-    showToast('Step 3/3: Generating faculty documents…');
-    try {
+      showToast('Step 3/3: Generating faculty documents…');
       await generateAllFacultyDocs();
-    } catch(e) { /* faculty docs are optional — don't block on it */ }
+      facultyStatus = 'ok';
+    } catch(e) { facultyStatus = 'failed: ' + e.message; }
 
-    showToast('Session ended. ' + archivedCount + ' sheets archived. Faculty docs generated.');
+    // v16.34 D4: surface the real outcome of each optional step.
+    showToast('Session ended. ' + archivedCount + ' sheet(s) archived (' + skippedCount + ' skipped). Routine PDF: ' + routineStatus + '. Faculty docs: ' + facultyStatus + '.');
     await loadSemesterManagement();
   } catch(e) {
     showToast('Error: ' + e.message);
