@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <!--
-  GPM ACADEMIC PORTAL — Frontend v16.36 (Reports auto-pick active session via autoPickSessionBatch; student-courses promise-cache getStudentCoursesCached across tabs)
+  GPM ACADEMIC PORTAL — Frontend v16.37 (Admin Faculty tab: _respCatalog/_editingFacultyId declared — Add+Edit forms render; btn-show-add-faculty bound; runtime-verified across all role tab loaders)
   Build: 2026-11-18
   Version: v16.20 (Two confirmed backend bugs. (1) "when external marks of term work is saved then internal got lost and vice versa" STILL happens after v16.19 — cell JSON proved termWork.internal={} while external={End Sem (TW)}. The saveMarksBatch merge logic was correct but findMarksRow read a STALE cell (didn't see the previous save's write) → merged matrix lacked the other section → writeMarksToSheet wiped it. Fix: writeMarksToSheet does its own flush+fresh read before writing and PRESERVES the other section from that read (if saving internal and passed matrix has no external but cell does, keep cell's external, and vice versa); saveMarksBatch flushes at start + passes matrixSection. (2) Foil crash "(co.ctAvg||0).toFixed is not a function" — CO attainment object stored ctAvg/etc as STRINGS via .toFixed(2), HTML consumer calls .toFixed(2) again → fails. Fixed: store raw NUMBERS. "unable to load term works marks in marks tab" was a consequence of bug 1 — internal was empty in the cell. All fixes are backend-only — redeploy the .gs.)
   UI feature modules:
@@ -5501,6 +5501,34 @@ document.getElementById('btn-admin-logout').addEventListener('click', () => {
 });
 
 // Show the Edit form for an existing faculty
+// v16.37: DECLARE the faculty-form state variables. ROOT CAUSE of "Add Faculty and Edit not
+//   working": ensureRespCatalog() READ _respCatalog on its first line while it was never
+//   declared → ReferenceError on EVERY Add/Edit click → renderFacultyForm threw → the faculty
+//   form never rendered for either mode. _FALLBACK_RESPONSIBILITY_CATALOG was also used but
+//   never defined, and the "+ Add New Faculty" button had NO click handler at all. Declares the
+//   state up front (fallback mirrors the backend RESPONSIBILITY_CATALOG) and binds the Add button.
+var _respCatalog = [];
+var _editingFacultyId = null;   // null = Add mode; facultyId string = Edit mode
+var _FALLBACK_RESPONSIBILITY_CATALOG = [
+  "HOD_CE", "HOD_CSE", "HOD_EE", "HOD_EC", "HOD_ME", "HOD_FTS",
+  "Hostel In-charge", "Library In-charge", "Examination In-charge",
+  "Admission In-charge", "Placement In-charge", "Training & Placement In-charge",
+  "Anti-Ragging Committee Member", "Grievance Committee Member",
+  "IQAC In-charge", "NBA/NAAC In-charge", "R&D In-charge",
+  "Industry-Institute Interaction Cell In-charge", "Alumni In-charge",
+  "Cultural Committee In-charge", "Sports In-charge", "Magazine Editor",
+  "NSS Program Officer", "Discipline Committee In-charge", "Time-Table In-charge",
+  "Mentorship In-charge", "Project Review In-charge",
+  "Workshop/Seminar In-charge", "Other"
+];
+
+// v16.37: "+ Add New Faculty" button — opens the faculty form in Add mode. (Previously this
+//   button had NO click handler and showAddFacultyForm did not exist, so clicking did nothing.)
+document.getElementById('btn-show-add-faculty').addEventListener('click', async () => {
+  _editingFacultyId = null;   // ensure Add mode (not a leftover Edit session)
+  await renderFacultyForm(null);
+});
+
 async function showEditFacultyForm(facultyId) {
   // Fetch fresh data so we get the current responsibilities
   const result = await apiCall('getAllFaculty', {});
